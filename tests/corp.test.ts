@@ -1147,6 +1147,36 @@ describe('军团分组：审查后加固', () => {
     expect(await reports()).toContain('kookaa.patrol')
   })
 
+  it.each(['updateChannelRole', 'createChannelRole'])('设权限遇到非明确拒绝（%s 网络错误）：一轮只建 1 个分类，下一轮也不再建新分类、只补建', async (method) => {
+    await setup(groupOn)
+    await person(1, CARD.krs)
+    await person(2, CARD.urex)
+    env.kook.fail(method, { code: 'ECONNRESET' }, 99)
+    await guard.patrol()
+    expect(categories()).toHaveLength(1)
+    await guard.patrol()
+    expect(categories()).toHaveLength(1)
+    expect(Object.keys(await entriesOf())).toHaveLength(1)
+    ;(env.kook as any).failures.length = 0
+    await guard.patrolNow()
+    expect((await entriesOf())['KR.S'].done).toBe(true)
+    await guard.patrol()
+    expect(categories()).toHaveLength(2)
+  })
+
+  it('建分类的答复丢了（超时）：这一轮不再建下一个军团的分类', async () => {
+    await setup(groupOn)
+    await person(1, CARD.krs)
+    await person(2, CARD.urex)
+    const real = env.kook.internal.createChannel
+    env.kook.internal.createChannel = async (p: any) => {
+      const out = await real(p)
+      throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })
+    }
+    await guard.patrol()
+    expect(env.kook.calling('createChannel')).toHaveLength(1)
+  })
+
   it('补建轮数只算真的发给 KOOK 的轮：24 小时冷却里的轮次不计数，不会被误停；补好权限后 kookaa.patrol 就补完', async () => {
     await setup(groupOn)
     await person(1, CARD.krs)
@@ -1223,7 +1253,7 @@ describe('军团分组：审查后加固', () => {
     expect(entry.deleted).toBeUndefined()
   })
 
-  it('某个军团建分类没成（不是被拒）：不占新建名额，后面的军团顺延补位', async () => {
+  it('某个军团建分类没成（不是被拒，不知道有没有建出来）：本轮停止新建，不往后顺延', async () => {
     await setup(groupOn)
     await person(1, '[AAA] 甲')
     await person(2, '[AAA] 乙')
@@ -1232,7 +1262,8 @@ describe('军团分组：审查后加固', () => {
     await person(5, '[DDD] 戊')
     env.kook.fail('createChannel', { code: 'ECONNRESET' }, 99, (p) => p.name === 'AAA 内部')
     await guard.patrol()
-    expect(categories().map((c) => c.name).sort()).toEqual(['BBB 内部', 'CCC 内部', 'DDD 内部'])
+    expect(env.kook.calling('createChannel')).toHaveLength(1)
+    expect(categories()).toHaveLength(0)
   })
 
   it('军团身份组这轮没有动（收回熔断）：不新建分组', async () => {

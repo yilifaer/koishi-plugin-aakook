@@ -1514,7 +1514,9 @@ export class Guard implements GuardControl {
         secured += res.secured
       }
       // a new category is visible to everybody until its permissions are set: nothing new while one is not hidden yet
-      const unhidden = Object.entries(entries).filter(([, e]) => !e.deleted && !e.adopted && e.categoryId && !e.secured.includes(e.categoryId)).map(([t]) => t)
+      const notHidden = (e: CorpChannelEntry) => !e.deleted && !e.adopted && (e.pending || (e.categoryId && !e.secured.includes(e.categoryId)))
+      const unhiddenNow = () => Object.entries(entries).filter(([, e]) => notHidden(e)).map(([t]) => t)
+      let unhidden = unhiddenNow()
       const queue = [...plan.create, ...plan.deferred]
       const tried = new Set<string>()
       let made = 0
@@ -1529,7 +1531,13 @@ export class Guard implements GuardControl {
             permFailed = true
             break
           }
+          // this one is not hidden yet (e.g. a 5xx / timeout / 429 that is not a clear refusal, or the answer was lost): no more new ones this round
+          if (notHidden(entries[ticker] ?? ({} as CorpChannelEntry))) {
+            this.logger.warn('军团分组 [%s]：分类没建好或权限没设好（不是被拒），本轮不再新建；下一轮先补它，补不好后面的军团一直建不出来', ticker)
+            break
+          }
         }
+        unhidden = unhiddenNow()
       }
       if (permFailed) {
         this.board.raise('corp-channel-perm', '⚠️ 军团分组：机器人建频道或设权限被 KOOK 拒绝，已暂停新建分组；请给机器人的身份组开「频道管理」和「管理角色权限」，开好后发 kookaa.patrol')

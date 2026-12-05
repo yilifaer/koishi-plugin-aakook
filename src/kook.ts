@@ -461,18 +461,24 @@ export class KookClient implements KookApi {
     return { ...channel, name: channel.name || name, isCategory: !!options.category }
   }
 
+  private loggedCreateRoleRejection = false
+
   async setChannelRole(channelId: string, target: { type: 'role_id' | 'user_id'; value: string }, allow: number, deny: number) {
     const internal = this.internal()
     if (typeof internal.updateChannelRole !== 'function' || typeof internal.createChannelRole !== 'function') throw new Error('KOOK 适配器没有频道权限方法')
-    const update = () => this.runner.call(() => internal.updateChannelRole({ channel_id: channelId, ...target, allow, deny }), { write: true })
+    // make the overwrite first (KOOK saying "exists already" is fine), then set allow / deny: no need to know what update does for a missing one
     try {
-      await update()
-    } catch (error) {
-      // no overwrite for this role / user yet (KOOK says no): make it, then set it. Other errors (offline, 429, network) go up as they are
-      if (!isExplicitRejection(error)) throw error
       await this.runner.call(() => internal.createChannelRole({ channel_id: channelId, ...target }), { write: true })
-      await update()
+    } catch (error) {
+      // other errors (offline, 429, network) go up as they are
+      if (!isExplicitRejection(error)) throw error
+      // log the first one only: lets us see what KOOK / the adapter really throws for "exists already" (role 0 always does)
+      if (!this.loggedCreateRoleRejection) {
+        this.loggedCreateRoleRejection = true
+        this.log(`createChannelRole 被拒（当作已存在，继续 update）：${errorText(error)}`)
+      }
     }
+    await this.runner.call(() => internal.updateChannelRole({ channel_id: channelId, ...target, allow, deny }), { write: true })
   }
 
   async getChannelRoles(channelId: string): Promise<ChannelRoles> {

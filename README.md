@@ -153,7 +153,7 @@ npm i koishi-plugin-aakook
 | `breakerCooldownHours` | 6 | 冷静期，也是统计的时间窗口 |
 | `kickPerHour` | 10 | 每小时最多踢几个，多的留到下一小时（1–1000） |
 
-踢人和「首次收回成员」共用一个计数。窗口内累计超过阈值，这一次一个都不做，报警并冷静。冷静期内只有「完整的巡检」才能判断情况是否已恢复；其他批次（进服、关联、AA 事件、10 分钟检查）里没有被拦的人，熔断状态原样保留。冷静期满后，只有完整巡检、或名单里包含全部被拦的人的那一批，才会放行同一批人；放行的人只受 `kickPerHour` 限制，不再顺延，也不计入熔断窗口（审计记 `kick-released` / `revoke-member-released`，`kickPerHour` 照样把它们算进去）；变化很大则重新冷静。踢人的放行和收回「成员」的放行各管各的。AA 无法判断的人太多（超过阈值）时，这一轮整轮不写，只报告。
+踢人和「首次收回成员」分开计数（各数各的窗口累计，阈值算法相同）。某一种在窗口内累计超过阈值，这一次一个都不做，报警并冷静。冷静期内只有「完整的巡检」才能判断情况是否已恢复；其他批次（进服、关联、AA 事件、10 分钟检查）里没有被拦的人，熔断状态原样保留。冷静期满后，只有完整巡检、或名单里包含全部被拦的人的那一批，才会放行同一批人；放行的人只受 `kickPerHour` 限制，不再顺延，也不计入熔断窗口（审计记 `kick-released` / `revoke-member-released`，`kickPerHour` 照样把它们算进去）；变化很大则重新冷静。踢人的放行和收回「成员」的放行各管各的。AA 无法判断的人太多（超过阈值）时，这一轮整轮不写，只报告。
 
 ### 运维
 
@@ -243,7 +243,7 @@ QQ 侧的回复如果没发出去（Koishi 发送失败不抛错、只返回空�
 
 - `session.kook.extra.body.joined_at` 的单位。单位不对或时间不合理时，插件改用收到事件的时间（日志一行）。
 - 各 KOOK 接口要哪个权限位；能不能改服务器主或高位成员的昵称（被 KOOK 拒绝只记一次，24 小时内不重试）。
-- 军团分组用到的 `internal.getChannelList` / `createChannel` / `getChannelRoleIndex` / `createChannelRole` / `updateChannelRole`：适配器 4.8.1 源码里有，真实服务器上**还没有实测**。「查看文字 / 语音频道」权限位是 2048；@全体成员 的 role_id 按 0 处理（KOOK 官方权限文档没写这个 ID）；`channel/list` 每页多少条、频道名长度上限、新建的子频道是否自动同步分类权限，都要在测试服务器上确认。
+- 军团分组用到的 `internal.getChannelList` / `createChannel` / `getChannelRoleIndex` / `createChannelRole` / `updateChannelRole`：适配器 4.8.1 源码里有。已在生产 KOOK 只读实测确认：`/channel/list` 不传 `type` 会返回所有类型（含分类 `is_category=true`，`type` 0 / 1 / 2 / 4），`meta` 有 `page_total`；@全体成员 在 `permission_overwrites` 里的 role_id 是 0。「查看文字 / 语音频道」权限位是 2048。仍未知：`updateChannelRole` 对还不存在的覆盖是报错还是静默成功（所以设权限先 `createChannelRole` 再 `updateChannelRole`，不依赖它）；频道名长度上限、新建的子频道是否自动同步分类权限，要在测试服务器上确认。
 - `internal.createGuildRole` 是否存在、新建身份组要机器人有什么权限、身份组名字的长度上限：**还没有实测**（本仓库没装适配器）。军团身份组上线前先在测试服务器用 `report` 看一轮，再切 `sync`。
 - `getUserView` 对非成员的返回：**还没有实测**，插件暂按「返回里没有 `roles`，或 `joined_at` 为 0 / 缺失，就是不在服务器」判断；如果真实接口对成员也不返回 `joined_at`，所有人会被当成不在服务器（不会踢人，但私聊命令会拒绝）。`getGuildView` 的 `master_id` 同样要实测。`/guild/user-list` 每页最多多少人（插件按 `page_total` 翻页）。
 - 机器人消息的识别用 `session.kook.extra.author.bot`；关联、判定按适配器 4.8.1 的结构写，没有在真实环境里跑过。
