@@ -192,25 +192,54 @@ describe('成员列表 / 身份组 / 单人', () => {
     expect([cat.isCategory, text.isCategory, voice.isCategory]).toEqual([true, false, false])
   })
 
-  it('setChannelRole：已有的覆盖直接 update；没有（KOOK 说不）就先 create 再 update；getChannelRoles 读回', async () => {
+  it('setChannelRole：先 create（已存在也当正常）再 update；getChannelRoles 读回', async () => {
     const { client, kook } = setup()
     const ch = kook.addChannel('文字')
-    await client.setChannelRole(ch.id, { type: 'role_id', value: '0' }, 0, 2048)
-    expect(kook.calling('createChannelRole')).toHaveLength(0)
-    await client.setChannelRole(ch.id, { type: 'user_id', value: '1000000009' }, 2048, 0)
+    await client.setChannelRole(ch.id, { type: 'role_id', value: '0' }, 0, 2048) // @全体成员 的覆盖本来就有：create 报已存在，继续 update
     expect(kook.calling('createChannelRole')).toHaveLength(1)
+    expect(kook.calling('updateChannelRole')).toHaveLength(1)
+    await client.setChannelRole(ch.id, { type: 'user_id', value: '1000000009' }, 2048, 0)
+    expect(kook.calling('createChannelRole')).toHaveLength(2)
     expect(await client.getChannelRoles(ch.id)).toEqual({
       roles: [{ id: '0', allow: 0, deny: 2048 }],
       users: [{ id: '1000000009', allow: 2048, deny: 0 }],
     })
   })
 
-  it('setChannelRole：网络错误不当成「没有覆盖」，不去 create', async () => {
+  it('setChannelRole：update 对不存在的覆盖静默成功（不创建）时，也能设好权限', async () => {
+    const { client, kook } = setup()
+    kook.silentMissingChannelRoleUpdate = true
+    const ch = kook.addChannel('文字')
+    await client.setChannelRole(ch.id, { type: 'user_id', value: '1000000009' }, 2048, 0)
+    expect((await client.getChannelRoles(ch.id)).users).toEqual([{ id: '1000000009', allow: 2048, deny: 0 }])
+  })
+
+  it('setChannelRole：create 报「已存在」时继续 update', async () => {
     const { client, kook } = setup()
     const ch = kook.addChannel('文字')
-    kook.fail('updateChannelRole', { code: 'ECONNRESET' })
+    kook.fail('createChannelRole', '权限已存在')
+    await client.setChannelRole(ch.id, { type: 'role_id', value: '0' }, 0, 2048)
+    expect(kook.calling('updateChannelRole')).toHaveLength(1)
+    expect((await client.getChannelRoles(ch.id)).roles).toEqual([{ id: '0', allow: 0, deny: 2048 }])
+  })
+
+  it('setChannelRole：create 被当成「已存在」吞掉时记一行日志（只记第一次）', async () => {
+    const kook = new FakeKook()
+    const logs: string[] = []
+    const client = new KookClient({ getBot: () => kook, runner: new KookRunner({ now: () => 1, sleep: async () => {} }), log: (m) => logs.push(m) })
+    const ch = kook.addChannel('文字')
+    await client.setChannelRole(ch.id, { type: 'role_id', value: '0' }, 0, 2048)
+    await client.setChannelRole(ch.id, { type: 'role_id', value: '0' }, 0, 2048)
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).toContain('createChannelRole')
+  })
+
+  it('setChannelRole：网络错误不当成「已存在」，不去 update', async () => {
+    const { client, kook } = setup()
+    const ch = kook.addChannel('文字')
+    kook.fail('createChannelRole', { code: 'ECONNRESET' })
     await expect(client.setChannelRole(ch.id, { type: 'role_id', value: '0' }, 0, 2048)).rejects.toThrow()
-    expect(kook.calling('createChannelRole')).toHaveLength(0)
+    expect(kook.calling('updateChannelRole')).toHaveLength(0)
   })
 
   it('createRole：data 是对象或数组都能读；resetRole 把权限 / hoist / mentionable 设成 0', async () => {

@@ -145,7 +145,10 @@ export class FakeKook implements KookBotLike {
         const channel = this.channels.get(String(p.channel_id))
         if (!channel) throw new Error('频道不存在')
         const entry = (p.type === 'role_id' ? channel.roles : channel.users).get(String(p.value))
-        if (!entry) throw new Error('权限不存在')
+        if (!entry) {
+          if (this.silentMissingChannelRoleUpdate) return {}
+          throw new Error('权限不存在')
+        }
         if (!this.ignoreChannelRoleUpdates) {
           entry.allow = p.allow ?? entry.allow
           entry.deny = p.deny ?? entry.deny
@@ -192,6 +195,8 @@ export class FakeKook implements KookBotLike {
 
   /** `updateChannelRole` answers fine but changes nothing (to test the read-back check). */
   ignoreChannelRoleUpdates = false
+  /** `updateChannelRole` on an overwrite that does not exist answers fine and creates nothing (what KOOK does is not known). */
+  silentMissingChannelRoleUpdate = false
 
   addChannel(name: string, options: { category?: boolean; parentId?: string; type?: number } = {}): FakeChannel {
     const id = String(this.nextChannelId++)
