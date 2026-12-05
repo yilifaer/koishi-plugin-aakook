@@ -1,0 +1,62 @@
+{
+  "name": "koishi-plugin-aakook",
+  "version": "0.1.0",
+  "description": "配合 AllianceAuth 插件 aa-qqbot，通过 QQ 关联给 KOOK 服务器把门：按 AA 判定发放身份组、同步昵称，到期移出不合格的人",
+  "main": "lib/index.js",
+  "typings": "lib/index.d.ts",
+  "files": [
+    "lib",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yilifaer/koishi-plugin-aakook.git"
+  },
+  "homepage": "https://github.com/yilifaer/koishi-plugin-aakook#readme",
+  "bugs": {
+    "url": "https://github.com/yilifaer/koishi-plugin-aakook/issues"
+  },
+  "keywords": [
+    "chatbot",
+    "koishi",
+    "plugin",
+    "kook",
+    "allianceauth",
+    "eve-online"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "peerDependencies": {
+    "koishi": "^4.18.0"
+  },
+  "koishi": {
+    "description": {
+      "zh": "配合 AllianceAuth 插件 aa-qqbot 给 KOOK 服务器把门：QQ 关联、发身份组、同步昵称、到期移出",
+      "en": "Gate a KOOK server with AllianceAuth (aa-qqbot): QQ linking, roles, nickname sync and timed removal"
+    },
+    "service": {
+      "required": [
+        "database",
+        "http"
+      ]
+    }
+  },
+  "devDependencies": {
+    "@koishijs/plugin-database-memory": "^3.7.0",
+    "@koishijs/plugin-http": "^0.6.3",
+    "@types/node": "^22.20.4",
+    "koishi": "^4.18.11",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}
