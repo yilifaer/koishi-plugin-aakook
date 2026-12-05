@@ -580,3 +580,84 @@ describe('describeStatus', () => {
     expect(text).not.toContain('AA_FAILED')
   })
 })
+
+describe('11. 卡片按钮', () => {
+  const BIND = 'aakook:bind'
+  const STATUS = 'aakook:status'
+
+  it('点「获取验证码」→ 私聊收到验证码，和文字命令一样；频道里只有一条只给他看的提示；码能用', async () => {
+    await env.kookButton(A, BIND)
+    const messages = env.kook.directTo(A)
+    expect(messages).toHaveLength(1)
+    const code = /KOOK-[A-Z0-9]{6}/.exec(messages[0])![0]
+    expect(env.kook.channel.every((m) => m.tempUserId === A && !m.content.includes(code))).toBe(true)
+    expect(env.kook.channel).toHaveLength(1)
+    expect(env.kook.channel[0].content).toContain('验证码已私聊发给你')
+    expect(env.kook.channel[0].channelId).toBe(IDS.verifyChannel)
+
+    // the same text as the typed command
+    const typed = await bind(B)
+    expect(messages[0].replace(/KOOK-[A-Z0-9]{6}/, 'X')).toBe(env.kook.directTo(B).at(-1)!.replace(typed, 'X'))
+
+    await env.qqGroupMessage('10001', code)
+    expect(await store.linkByKook(A)).toMatchObject({ qq: '10001' })
+  })
+
+  it('点击里只有 body 有服务器和频道（session 上没有）也认', async () => {
+    await env.kookButton(A, BIND, { bare: true })
+    expect(env.kook.directTo(A)).toHaveLength(1)
+    expect(env.kook.channel[0].channelId).toBe(IDS.verifyChannel)
+  })
+
+  it('点「获取验证码」私聊失败 → 临时消息只给点击者，没有频道公开消息', async () => {
+    env.kook.dmBlocked.add(A)
+    await env.kookButton(A, BIND)
+    expect(env.kook.directTo(A)).toEqual([])
+    expect(env.kook.channel).toHaveLength(1)
+    expect(env.kook.channel[0]).toMatchObject({ tempUserId: A, channelId: IDS.verifyChannel })
+    expect(env.kook.channel[0].content).toMatch(/KOOK-[A-Z0-9]{6}/)
+  })
+
+  it('点「查看我的状态」→ 私聊状态，频道里没有公开消息；私聊失败 → 临时消息', async () => {
+    await env.kookButton(A, STATUS)
+    expect(env.kook.directTo(A)).toHaveLength(1)
+    expect(env.kook.directTo(A)[0]).toContain('关联的 QQ')
+    expect(env.kook.channel).toEqual([])
+
+    env.kook.dmBlocked.add(B)
+    await env.kookButton(B, STATUS)
+    expect(env.kook.channel).toHaveLength(1)
+    expect(env.kook.channel[0]).toMatchObject({ tempUserId: B, channelId: IDS.verifyChannel })
+  })
+
+  it('别的服务器的点击、机器人的点击、未知按钮 → 忽略，不报错', async () => {
+    await env.kookButton(A, BIND, { guildId: '2999999999' })
+    await env.kookButton(A, BIND, { isBot: true })
+    await env.kookButton(A, 'something:else')
+    await env.kookButton(A, '')
+    expect(env.kook.calls).toEqual([])
+    expect(await env.app.database.get('aakook_code', {})).toEqual([])
+  })
+
+  it('按钮和文字命令共用限流：5 次「绑定」（混合）后第 6 次被拒', async () => {
+    await env.kookMessage(A, '绑定')
+    await env.kookButton(A, BIND)
+    await env.kookMessage(A, '绑定')
+    await env.kookButton(A, BIND)
+    await env.kookButton(A, BIND)
+    expect(env.kook.directTo(A).filter((t) => /KOOK-[A-Z0-9]{6}/.test(t))).toHaveLength(5)
+    await env.kookButton(A, BIND)
+    expect(env.kook.directTo(A).at(-1)).toContain('10 分钟后再试')
+    await env.kookMessage(A, '绑定')
+    expect(env.kook.directTo(A).at(-1)).toContain('10 分钟后再试')
+  })
+
+  it('「状态」按钮和文字命令共用 1 分钟限流', async () => {
+    await env.kookButton(A, STATUS)
+    await env.kookMessage(A, '状态')
+    await env.kookButton(A, STATUS)
+    const replies = env.kook.directTo(A)
+    expect(replies.filter((t) => t.includes('关联的 QQ'))).toHaveLength(1)
+    expect(replies.filter((t) => t.includes('请稍后再试'))).toHaveLength(2)
+  })
+})

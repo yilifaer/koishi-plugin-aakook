@@ -35,7 +35,7 @@ export function registerCommands(ctx: Context, config: Config, guard: GuardContr
   const root = ctx.command('kookaa', 'KOOK 把门：运维命令')
     .action(({ session }) => {
       if (!allowed(session)) return ''
-      return reply('kookaa.status 状态｜kookaa.patrol 马上巡检｜kookaa.check <kook:ID|qq:号> 只看不改｜kookaa.unlink <kook:ID|qq:号> 解除关联｜kookaa.pause / kookaa.resume 暂停 / 恢复｜kookaa.kicknow 放行熔断冷静期')
+      return reply('kookaa.status 状态｜kookaa.patrol 马上巡检｜kookaa.check <kook:ID|qq:号> 只看不改｜kookaa.unlink <kook:ID|qq:号> 解除关联｜kookaa.pause / kookaa.resume 暂停 / 恢复｜kookaa.kicknow 放行熔断冷静期｜kookaa.card 在验证频道发绑定卡片')
     })
 
   root.subcommand('.status', '看模式、配置核对、上次巡检')
@@ -79,6 +79,9 @@ export function registerCommands(ctx: Context, config: Config, guard: GuardContr
 
   root.subcommand('.resume', '恢复')
     .action(async ({ session }) => (allowed(session) ? reply(await guard.resume(`operator:${session.platform}:${session.userId}`)) : ''))
+
+  root.subcommand('.card', '在验证频道发一张带按钮的卡片（发完请手动置顶）')
+    .action(async ({ session }) => (allowed(session) ? reply(await guard.postCard(`operator:${session.platform}:${session.userId}`)) : ''))
 
   root.subcommand('.kicknow', '放行熔断冷静期：被拦的人不再顺延，按每小时上限（kickPerHour）立即开始移出')
     .action(async ({ session }) => (allowed(session) ? reply(await guard.kickNow(`operator:${session.platform}:${session.userId}`)) : ''))

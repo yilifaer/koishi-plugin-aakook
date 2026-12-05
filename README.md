@@ -126,7 +126,7 @@ npm i koishi-plugin-aakook
 
 ### 文案
 
-`remindNewTemplate`、`remindDeniedTemplate`、`remindLastTemplate`、`codeTemplate` 都能在控制台改，可用的 `{占位符}` 见各自的说明。时间一律按北京时间显示。
+`remindNewTemplate`、`remindDeniedTemplate`、`remindLastTemplate`、`codeTemplate`、`cardTemplate` 都能在控制台改，可用的 `{占位符}` 见各自的说明。时间一律按北京时间显示。
 
 ## 命令
 
@@ -142,6 +142,24 @@ npm i koishi-plugin-aakook
 
 QQ 侧：整条消息只有验证码（`KOOK-XXXXXX`，不分大小写）才会被接受，一个 QQ 10 分钟内最多试 10 次。这个 QQ 已关联了别的 KOOK 账号时不会直接替换，机器人会让他在 10 分钟内**私聊** QQ 机器人发「确认 KOOK-XXXXXX」，确认后旧账号按「失去关联」处理并收到私聊通知，同时写审计、发运维报告。发出确认提示的同时这个验证码就作废了，待确认记录存在数据库里（重载后仍有效），只有发码的那个 QQ 私聊发「确认 …」才有效，别人抄去也没用。
 
+### 绑定卡片（按钮）
+
+在「验证」频道固定一张带按钮的卡片，成员点按钮就能拿验证码，不用记命令。
+
+1. 配好 `verifyChannelId`（「验证」频道 ID），确认机器人在这个频道有「发送消息」权限。
+2. 运维发 `kookaa.card`，机器人在验证频道发出卡片，回复里带消息 ID。
+3. 在 KOOK 里手动置顶这张卡片；旧卡片可以删掉。
+
+卡片上的按钮：
+
+| 按钮 | 作用 |
+|---|---|
+| 获取验证码 | 和发「绑定」完全一样：私聊发验证码，私聊失败用只有本人看得见的临时消息；限流和文字命令共用 |
+| 查看我的状态 | 和发「状态」一样：结果私聊给本人，私聊失败用临时消息，不在频道里公开发 |
+| 去 AA 绑定 QQ | 打开 `bindUrl`；`bindUrl` 为空时不放这个按钮 |
+
+卡片正文是 `cardTemplate`（KMarkdown，原样使用，只替换 `{bindUrl}`），改完要再发一次 `kookaa.card` 才会出新卡片。只处理本服务器里、非机器人的点击；其他服务器、机器人的点击和不认识的按钮一律忽略。`mode` 是 `off` 时按钮和文字命令一样照常工作，`kookaa.card` 也能发（日志里会记一行）。
+
 ### 管理命令
 
 只有 `operators` 里的人，在私聊或 `reportTo` 对应的频道里才有回应，其他人一律不回。参数必须带前缀 `kook:<ID>` 或 `qq:<号>`，不带前缀会提示写法。
@@ -153,6 +171,7 @@ QQ 侧：整条消息只有验证码（`KOOK-XXXXXX`，不分大小写）才会�
 | `kookaa.check kook:<ID>` 或 `qq:<号>` | 实时问一次 AA，显示关联、各身份组判定、倒计时。只看不改。在私聊里显示完整 QQ；在 `reportTo` 群里 QQ 打码 |
 | `kookaa.unlink kook:<ID>` 或 `qq:<号>` | 先回显「谁 ↔ QQ」，60 秒内再发一次同样的命令并加 `-y` 才执行，写审计 |
 | `kookaa.pause` / `kookaa.resume` | 暂停：立即停止所有写操作，状态存库，重启后仍然暂停；恢复后马上巡检，过期的人先补最后提醒 |
+| `kookaa.card` | 在 `verifyChannelId` 频道发绑定卡片（见上一节）。频道 ID 为空或 KOOK 不在线时说明原因，不发 |
 | `kookaa.kicknow` | 放行熔断冷静期。被拦住的人标记为已放行：不再顺延，按 `kickPerHour` 立即开始移出（还没收到最后提醒的先补提醒，满 1 小时后才移出） |
 
 ### 运维报告

@@ -158,6 +158,8 @@ export interface KookApi {
   sendTemp(channelId: string, userId: string, content: string): Promise<boolean>
   /** Plain channel message (KMarkdown). */
   sendChannel(channelId: string, content: string): Promise<boolean>
+  /** A card message (type 10) in a channel; returns the message id ('' if KOOK did not give one). Throws on failure. */
+  sendCard(channelId: string, cardJson: string): Promise<string>
 }
 
 // ================================================================ policy (K3-K5, pure)
@@ -367,6 +369,8 @@ export interface GuardControl {
   unlink(target: { kind: 'kook' | 'qq'; id: string }, actor: string): Promise<string>
   /** Echo line for the unlink confirmation, e.g. `名字#1234 ↔ QQ 12****89`; null if no such link. */
   describeLink(target: { kind: 'kook' | 'qq'; id: string }): Promise<string | null>
+  /** Post the bind card (buttons) into the verify channel (kookaa.card). Returns the text to answer with. */
+  postCard(actor: string): Promise<string>
 }
 
 /** Audit actions written to `aakook_audit.action` (the breaker counts `kick` and `revoke-member`). */

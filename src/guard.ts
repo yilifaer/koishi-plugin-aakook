@@ -10,6 +10,7 @@ import {
 import {
   escapeKmd, FailureLog, isExplicitRejection, KookClient, KookOfflineError, KookRunner, markAdmins, mentionKmd, sanitizeJoinedAt,
 } from './kook'
+import { buildCard } from './card'
 import { LinkService } from './link'
 import { makeDeliver, maskQq, Notifier } from './notifier'
 import { planBatch } from './policy'
@@ -1244,6 +1245,22 @@ export class Guard implements GuardControl {
     await this.store.audit('pause', '', '', automatic ? '机器人被移出服务器，自动暂停' : '暂停', actor)
     if (automatic) this.notifier.push('⚠️ 机器人被移出了本服务器，已自动暂停（不再改身份组、昵称，不提醒、不踢人）')
     return '已暂停：不再改身份组、昵称，不提醒、不踢人。发送 kookaa.resume 恢复。'
+  }
+
+  async postCard(actor: string): Promise<string> {
+    const channel = normalizeKookId(this.config.verifyChannelId)
+    if (!channel) return '没有发出卡片：插件配置里的「验证」频道 ID（verifyChannelId）是空的。请填上频道 ID 后再发 kookaa.card。'
+    const api = this.kookApi()
+    if (!api) return '没有发出卡片：KOOK 机器人不在线。等它上线后再发 kookaa.card。'
+    if (this.config.mode === 'off') this.logger.info('模式是 off，但运维 %s 要求发卡片，照发', actor)
+    try {
+      const id = await api.sendCard(channel, buildCard(this.config))
+      this.logger.info('运维 %s 在验证频道发出了绑定卡片（消息 ID %s）', actor, id || '未知')
+      return `✅ 已在验证频道发出卡片，请手动置顶；旧卡片可以删掉。${id ? `（消息 ID：${id}）` : ''}`
+    } catch (error) {
+      this.logger.warn('发卡片失败：%s', errorText(error))
+      return `❌ 没有发出卡片：${errorText(error)}。请确认机器人在验证频道有「发送消息」权限。`
+    }
   }
 
   async resume(actor: string): Promise<string> {
