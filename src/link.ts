@@ -102,6 +102,19 @@ type Outcome =
   | { kind: 'linked'; kookId: string; qq: string; oldQq: string | null }
   | { kind: 'transferred'; kookId: string; qq: string; fromKookId: string; oldQq: string | null }
 
+/** `value` of the buttons on the bind card (see card.ts). */
+export const BUTTON_BIND = 'aakook:bind'
+export const BUTTON_STATUS = 'aakook:status'
+
+/** Who did something in KOOK and where, whether it was a typed command or a button click. */
+interface KookActor {
+  userId?: string
+  isBot: boolean
+  direct: boolean
+  guildId?: string
+  channelId?: string
+}
+
 interface KookGate {
   userId: string
   /** The channel the command came from; null in a private chat. */
@@ -133,6 +146,10 @@ export class LinkService {
     for (const command of commands) this.disposers.push(() => command.dispose())
     // a plain listener, not a middleware: it can never stop other plugins from seeing the message
     this.disposers.push(ctx.on('message', (session) => this.onQqMessage(session)))
+    // clicks on the bind card's buttons: the same paths as the typed commands
+    this.disposers.push(ctx.on('interaction/button', (session) => {
+      this.onButton(session).catch((error) => this.logger.warn('处理按钮点击出错：%s', errorText(error)))
+    }))
   }
 
   dispose() {
@@ -211,14 +228,24 @@ export class LinkService {
 
   // ---------------------------------------------------------------- KOOK side
 
-  /** Only our bot, our server (or a private chat with someone in it), and never bots. */
+  /** Typed command: only our bot, our server (or a private chat with someone in it), and never bots. */
   private async gate(session: Session): Promise<KookGate | null> {
+    return this.admit(session, {
+      userId: session.userId,
+      // whether the author is a bot is in the raw event (`extra.author.bot`); `isBot` of the Satori user is only a fallback
+      isBot: (session as any).kook?.extra?.author?.bot === true || !!session.event.user?.isBot,
+      direct: !!session.isDirect,
+      guildId: session.guildId,
+      channelId: session.channelId,
+    })
+  }
+
+  private async admit(session: Session, actor: KookActor): Promise<KookGate | null> {
     const { config, hooks } = this.deps
     if (session.platform !== 'kook' || session.selfId !== config.kookBotId) return null
-    const userId = session.userId
-    // whether the author is a bot is in the raw event (`extra.author.bot`); `isBot` of the Satori user is only a fallback
-    if (!userId || userId === session.selfId || (session as any).kook?.extra?.author?.bot === true || session.event.user?.isBot) return null
-    if (session.isDirect) {
+    const userId = actor.userId
+    if (!userId || userId === session.selfId || actor.isBot) return null
+    if (actor.direct) {
       try {
         if (!(await hooks.isInGuild(userId))) return null
       } catch (error) {
@@ -227,13 +254,37 @@ export class LinkService {
       }
       return { userId, channelId: null }
     }
-    if (session.guildId !== config.guildId || !session.channelId) return null
-    return { userId, channelId: session.channelId }
+    if (actor.guildId !== config.guildId || !actor.channelId) return null
+    return { userId, channelId: actor.channelId }
+  }
+
+  /**
+   * A click on a card button. Facts of @satorijs/adapter-kook 4.8.1: `session.userId` is undefined (a click has no
+   * `author_id`), the clicker is `session.event.user` and `extra.body.user_id`, the server and channel are also in the body.
+   */
+  private async onButton(session: Session) {
+    const value = (session as any).event?.button?.id
+    if (value !== BUTTON_BIND && value !== BUTTON_STATUS) return
+    const body = (session as any).kook?.extra?.body ?? {}
+    const clicker = session.userId || session.event?.user?.id || body.user_id
+    const gate = await this.admit(session, {
+      userId: clicker ? String(clicker) : undefined,
+      isBot: body.user_info?.bot === true || !!session.event?.user?.isBot,
+      direct: false,
+      guildId: session.guildId || body.guild_id,
+      channelId: session.channelId || body.target_id,
+    })
+    if (!gate) return
+    if (value === BUTTON_BIND) await this.bind(gate)
+    else await this.status(gate)
   }
 
   private async onBind(session: Session) {
     const gate = await this.gate(session)
-    if (!gate) return
+    if (gate) await this.bind(gate)
+  }
+
+  private async bind(gate: KookGate) {
     const { config, store } = this.deps
     const now = this.now
     if (!this.bindLimit.hit(gate.userId, now)) {
@@ -283,7 +334,10 @@ export class LinkService {
 
   private async onStatus(session: Session) {
     const gate = await this.gate(session)
-    if (!gate) return
+    if (gate) await this.status(gate)
+  }
+
+  private async status(gate: KookGate) {
     const { store, config } = this.deps
     if (!this.statusLimit.hit(gate.userId, this.now)) {
       await this.deliverPrivate(gate, '请稍后再试。')

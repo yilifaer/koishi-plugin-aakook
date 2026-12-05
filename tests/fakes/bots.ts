@@ -117,6 +117,13 @@ export interface FakeEnv {
   kookMessage(userId: string, content: string, options?: { channelId?: string; guildId?: string; isBot?: boolean; username?: string }): Promise<void>
   /** A KOOK direct message to the bot. */
   kookDirect(userId: string, content: string, options?: { isBot?: boolean }): Promise<void>
+  /**
+   * A click on a card button, built like @satorijs/adapter-kook 4.8.1 does it: type `interaction/button`,
+   * `session.event.button.id` = the button's value, `session.userId` is undefined (the click has no `author_id`),
+   * the clicker is `session.event.user` (without id), the raw body is `session.kook.extra.body`.
+   * `bare`: the session has no guild / channel at all (only the body has them).
+   */
+  kookButton(userId: string, value: string, options?: { guildId?: string; channelId?: string; isBot?: boolean; bare?: boolean }): Promise<void>
   /** A KOOK `guild-member-added` event; `joinedAt` ends up in `session.kook.extra.body.joined_at`. */
   kookJoin(userId: string, options?: { guildId?: string; joinedAt?: unknown }): Promise<void>
   /** A KOOK `guild-member-deleted` event (the adapter's name for `exited_guild`). */
@@ -191,6 +198,29 @@ export async function createFakeEnv(options: EnvOptions = {}): Promise<FakeEnv> 
       })
       session.content = content
       session.setInternal('kook', { extra: { author: { id: userId, bot: opts.isBot === true } } })
+      kookBot.dispatch(session)
+      await settle()
+    },
+    async kookButton(userId, value, opts = {}) {
+      const gid = opts.guildId ?? guildId
+      const cid = opts.channelId ?? IDS.verifyChannel
+      const session = kookBot.session({
+        type: 'interaction/button',
+        timestamp: clock.now,
+        user: { name: `用户${userId}`, isBot: opts.isBot === true },
+        ...(opts.bare ? {} : { guild: { id: gid }, channel: { id: cid, type: Universal.Channel.Type.TEXT } }),
+        button: { id: value },
+      } as any)
+      session.setInternal('kook', {
+        target_id: cid,
+        extra: {
+          type: 'message_btn_click',
+          body: {
+            value, msg_id: 'card-1', user_id: userId, target_id: cid, channel_type: 'GROUP', guild_id: gid,
+            user_info: { id: userId, username: `用户${userId}`, bot: opts.isBot === true },
+          },
+        },
+      })
       kookBot.dispatch(session)
       await settle()
     },

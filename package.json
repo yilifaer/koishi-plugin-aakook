@@ -1,6 +1,6 @@
 {
   "name": "koishi-plugin-aakook",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "配合 AllianceAuth 插件 aa-qqbot，通过 QQ 关联给 KOOK 服务器把门：按 AA 判定发放身份组、同步昵称，到期移出不合格的人",
   "main": "lib/index.js",
   "typings": "lib/index.d.ts",

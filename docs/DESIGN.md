@@ -69,7 +69,7 @@ export function describeStatus(input: { link: LinkRecord | null; record: MemberR
 
 export class LinkService {
   constructor(deps: LinkDeps)               // LinkDeps 在 types.ts
-  /** 注册 ctx.platform('kook') 下的「绑定」「解绑」「状态」命令，和 onebot 消息监听。返回前不做任何网络请求。 */
+  /** 注册 ctx.platform('kook') 下的「绑定」「解绑」「状态」命令、卡片按钮监听（interaction/button），和 onebot 消息监听。返回前不做任何网络请求。 */
   install(): void
   dispose(): void
   /** 运维强制解绑（commands.ts 的 kookaa.unlink 调它）：删关联、写审计、触发 hooks.onLinkChange。返回被删的关联。 */
@@ -86,6 +86,7 @@ K2 必须遵守的合同：
 5. 所有发出的消息里，外部输入（KOOK 用户名、`name#识别号`）：QQ 回复用 `h.text()` 包裹后再和模板拼接；发给 KOOK 的（`kook.sendDirect` / `sendTemp`）用 `escapeKmd()`。验证码**只**走 `sendDirect`，失败才 `sendTemp`（仅限在频道里发起时）；私聊里发起且私聊失败 → 不发码，写一行日志。验证码不得出现在任何普通频道消息里。
 6. 频率：同一 KOOK 用户 10 分钟 ≤ 5 次拿码；同一 QQ 10 分钟 ≤ 10 次试码（超了不再回复）；「状态」同一人每分钟 ≤ 1 次；「状态」用 `record.lastResult`，10 分钟内不触发 AA（K2 不调 AA，只读库）。
 7. 时钟全部用 `deps.now()`，不要直接 `Date.now()`。
+8. **卡片按钮**（`card.ts` 的 `buildCard`，`kookaa.card` 发出）：按钮的 `value` 是 `aakook:bind` / `aakook:status`。`ctx.on('interaction/button')` 只处理 kook 平台、本机器人、这两个 value，其他一律忽略。适配器 4.8.1 的事实：点击事件的 `session.userId` 是 `undefined`（点击没有 `author_id`），点击者在 `session.event.user`（和 `session.kook.extra.body.user_id`），服务器和频道取 `session.guildId || body.guild_id`、`session.channelId || body.target_id`；`body.user_info.bot === true` 忽略。点击者 ID 依次取 `session.userId`、`session.event.user.id`、`body.user_id`。文字命令和按钮共用同一个 `admit()`（平台、机器人、服务器、私聊在服务器里的检查）和同一组 `bind()` / `status()`，所以限流、私聊 → 临时消息兜底、文案完全相同；`mode` 为 `off` 时和文字命令一样（link 不看模式）。
 
 ## 4. policy.ts（K3–K5）
 
@@ -161,7 +162,7 @@ guard 的职责边界：
 3. **触发时机**与规格第 7 节一致；巡检互斥；`guild-member-added` 的 `firstSeenAt` 用 `sanitizeJoinedAt(session.kook.extra.body.joined_at, now)`，不合理就用收到事件的时间；`guild-deleted` 只在 `session.kook.extra.type` 是 `self_exited_guild` / `deleted_guild`、且 `extra.body.guild_id`（取不到才用 `session.guildId`，它在这个事件里是机器人自己的 ID）等于 `config.guildId` 时才自动暂停；机器人消息按 `session.kook.extra.author.bot` 识别。
 4. **配置错误状态**：`validateConfig()` 有致命问题或成员群核对不通过 → 什么都不做，只报告。
 
-`commands.ts`：`kookaa.status` / `patrol` / `check` / `unlink` / `pause` / `resume` / `kicknow`，参数用 `parseTarget`（`kook:<ID>` / `qq:<号>`，没前缀拒绝）；只有 `isOperator(config, session.platform, session.userId)` 为真、且在 `reportTo` 对应的频道或私聊里才回应。
+`commands.ts`：`kookaa.status` / `patrol` / `check` / `unlink` / `pause` / `resume` / `kicknow` / `card`（`guard.postCard`：`verifyChannelId` 为空或 KOOK 不在线时说明原因；经 `KookRunner` 用 `internal.createMessage` 发 type 10 卡片；`off` 模式也发，日志一行），参数用 `parseTarget`（`kook:<ID>` / `qq:<号>`，没前缀拒绝）；只有 `isOperator(config, session.platform, session.userId)` 为真、且在 `reportTo` 对应的频道或私聊里才回应。
 
 ## 6. 测试假件（tests/fakes/）怎么用
 

@@ -56,6 +56,7 @@ export interface Config {
   remindDeniedTemplate: string
   remindLastTemplate: string
   codeTemplate: string
+  cardTemplate: string
 }
 
 export const DEFAULT_TEXTS = {
@@ -67,6 +68,8 @@ export const DEFAULT_TEXTS = {
     '还剩 {hours} 小时：请在 {deadline}（北京时间）前完成验证，否则会被移出服务器。验证方法：发送「绑定」拿验证码，再用你自己的 QQ 在联盟 QQ 群里发出。发送「状态」查看原因。',
   codeTemplate:
     '你的验证码：{code}（{minutes} 分钟内有效）。请用你在 AA 上绑定的 QQ，在联盟 QQ 群里或私聊 QQ 机器人，单独发送这一行。不要把验证码发给别人。',
+  cardTemplate:
+    '**加入联盟 KOOK 服务器**\n本服务器只对联盟成员开放。\n1. 点「获取验证码」，机器人会私聊你一个验证码。\n2. 用你在 AA 绑定的 QQ，把验证码发到联盟 QQ 群，或私聊 QQ 机器人。\n也可以在任意频道发送「绑定」。还没在 AA 绑定 QQ 的，先点「去 AA 绑定 QQ」。',
 }
 
 const modeSchema = Schema.union([
@@ -168,6 +171,8 @@ export const Config: Schema<Config> = Schema.intersect([
       .description('到期前的最后提醒。可用 `{hours}`、`{deadline}`。'),
     codeTemplate: Schema.string().role('textarea').default(DEFAULT_TEXTS.codeTemplate)
       .description('发验证码的私聊。可用 `{code}`、`{minutes}`。'),
+    cardTemplate: Schema.string().role('textarea').default(DEFAULT_TEXTS.cardTemplate)
+      .description('「验证」频道里固定卡片的正文（KMarkdown，原样使用）。可用 `{bindUrl}`。运维发 `kookaa.card` 才会发出新卡片。'),
   }).description('文案'),
 ]) as Schema<Config>
 

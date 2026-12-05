@@ -389,4 +389,9 @@ export class KookClient implements KookApi {
       return false
     }
   }
+
+  async sendCard(channelId: string, cardJson: string): Promise<string> {
+    const result: any = await this.runner.call(() => this.internal().createMessage({ type: 10, target_id: channelId, content: cardJson }), { write: true })
+    return typeof result?.msg_id === 'string' ? result.msg_id : ''
+  }
 }
