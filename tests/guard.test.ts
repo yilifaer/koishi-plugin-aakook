@@ -1460,3 +1460,123 @@ describe('F13. kicknow 的说法', () => {
     expect(env.qqBot.sent.at(-1)!.text).not.toContain('不会立刻')
   })
 })
+
+describe('白名单的另外两种来源：身份组、QQ 号', () => {
+  const reply = () => env.qqBot.sent.map((m) => m.text)
+  const WL_ROLE = 7000001
+  const WL = { whitelistRoles: [String(WL_ROLE)] }
+
+  it('身份组命中：不提醒、不踢，已有的倒计时被清掉', async () => {
+    await setup(WL)
+    member(1, { roles: [WL_ROLE] })
+    member(2)
+    await setMemberCount(50)
+    await seed(1)
+    await seed(2)
+    await guard.patrol()
+    expect([1, 2].map(hasMember)).toEqual([true, false])
+    expect((await rec(1))!.deadline).toBeNull()
+    expect(env.kook.directTo(U(1))).toHaveLength(0)
+  })
+
+  it('白名单身份组的人，成员身份组照常按 AA 给', async () => {
+    await setup(WL)
+    member(1, { roles: [WL_ROLE] })
+    await link(1)
+    env.aa.allow(TEST.memberGroup, Q(1))
+    await guard.patrol()
+    expect(rolesOf(1).sort()).toEqual([WL_ROLE, ROLE.member].sort())
+  })
+
+  it('踢人前实时复核发现刚挂上白名单身份组：不踢', async () => {
+    await setup(WL)
+    member(1)
+    await seed(1)
+    env.kook.viewPatch.set(U(1), { roles: [WL_ROLE] })
+    await guard.patrol()
+    expect(hasMember(1)).toBe(true)
+    expect(env.kook.calling('kickoutGuildUser')).toHaveLength(0)
+  })
+
+  it('踢人前实时复核拿不到身份组（按已离开处理）：不踢', async () => {
+    await setup(WL)
+    member(1)
+    await seed(1)
+    env.kook.viewPatch.set(U(1), { roles: undefined })
+    await guard.patrol()
+    expect(hasMember(1)).toBe(true)
+    expect(env.kook.calling('kickoutGuildUser')).toHaveLength(0)
+    env.kook.viewPatch.clear()
+    await guard.patrol()
+    expect(hasMember(1)).toBe(false)
+  })
+
+  it('QQ 白名单：绑定后免检；换绑到名单外的 QQ 恢复正常判定', async () => {
+    await setup({ qqWhitelist: [Q(1)] })
+    member(1)
+    await link(1)
+    env.aa.set(TEST.memberGroup, Q(1), DENY_NO_ACCESS)
+    env.aa.set(TEST.memberGroup, Q(99), DENY_NO_ACCESS)
+    await seed(1, { everLinked: true, deadlineWhy: 'denied', reason: 'NO_ACCESS' })
+    await guard.patrol()
+    expect(hasMember(1)).toBe(true)
+    expect((await rec(1))!.deadline).toBeNull()
+    await store.setLink(U(1), Q(99), env.clock.now)
+    await seed(1, { everLinked: true, deadlineWhy: 'denied', reason: 'NO_ACCESS' })
+    await guard.patrol()
+    expect(hasMember(1)).toBe(false)
+  })
+
+  it('check 说明白名单是哪一种命中的（QQ 号不显示）', async () => {
+    await setup({ whitelistRoles: [String(WL_ROLE)], qqWhitelist: [Q(2)], whitelist: [U(3)] })
+    env.kook.addRole(WL_ROLE, '友军')
+    member(1, { roles: [WL_ROLE] })
+    member(2)
+    member(3)
+    await link(2)
+    for (const [n, part] of [[1, '身份组「友军」'], [2, 'QQ 白名单'], [3, 'KOOK ID']] as const) {
+      await env.qqPrivate(OPERATOR, `kookaa.check kook:${U(n)}`)
+      expect(reply().pop()).toContain(`白名单：${part}`)
+    }
+  })
+
+  it('从未绑定的人失去白名单身份组：收到首次提醒，倒计时从这一刻起算，当轮不踢', async () => {
+    await setup(WL)
+    await store.setKv(kvKeys.activeSince(IDS.guild), env.clock.now - 100 * H)
+    member(1, { roles: [WL_ROLE] })
+    await seed(1, { firstSeenAt: env.clock.now - 90 * H, deadline: null, deadlineStart: null, deadlineWhy: null, finalRemindedAt: null })
+    await setMemberCount(50)
+    await guard.patrol()
+    expect(env.kook.directTo(U(1))).toHaveLength(0)
+    const protectedAt = env.clock.now
+    env.kook.members.get(U(1))!.roles = []
+    advance(H)
+    await guard.patrol()
+    expect(hasMember(1)).toBe(true)
+    expect(env.kook.directTo(U(1))).toHaveLength(1)
+    expect(env.kook.directTo(U(1))[0]).toContain('欢迎')
+    expect((await rec(1))!.deadline).toBe(protectedAt + 48 * H)
+  })
+
+  it('whitelistRoles 里有服务器里不存在的身份组：巡检告警，改对后解除', async () => {
+    await setup({ whitelistRoles: ['7000009'] })
+    member(1)
+    await setMemberCount(50)
+    await guard.patrol()
+    expect(await reports()).toContain('白名单身份组 7000009 在服务器里不存在')
+    expect(await guard.statusReport()).toContain('不存在')
+    env.kook.addRole(7000009, '友军')
+    await guard.patrol()
+    expect(await reports()).toContain('白名单身份组')
+    expect(await guard.statusReport()).not.toContain('不存在')
+  })
+
+  it('check：KOOK ID 命中时不再查身份组；已离开的人不提示「读不到身份组」', async () => {
+    await setup({ whitelistRoles: [String(WL_ROLE)], whitelist: [U(1)] })
+    member(1)
+    await env.qqPrivate(OPERATOR, `kookaa.check kook:${U(1)}`)
+    expect(reply().pop()).toContain('白名单：KOOK ID')
+    await env.qqPrivate(OPERATOR, `kookaa.check kook:${U(2)}`)
+    expect(reply().pop()).not.toContain('读不到身份组')
+  })
+})

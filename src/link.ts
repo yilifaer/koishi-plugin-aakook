@@ -75,6 +75,11 @@ export function describeStatus(input: { link: LinkRecord | null; record: MemberR
 // ---------------------------------------------------------------- small helpers
 
 const TEN_MINUTES = 10 * 60_000
+/** A reply that failed this long after the first try is not sent again (it may have gone out after a timeout). */
+const FALLBACK_WINDOW_MS = 5_000
+const FALLBACK_TEXT = '✅ 关联成功。如果不是你本人操作，请联系管理员'
+/** Last three characters, for logs (never the whole group number or QQ). */
+const tail3 = (value: string | undefined) => String(value ?? '').slice(-3)
 
 /** "at most `limit` hits per window" per key, in memory. */
 class RateLimiter {
@@ -376,11 +381,27 @@ export class LinkService {
     }
   }
 
-  private async qqReply(session: Session, text: string) {
+  /**
+   * Koishi's `session.send` swallows send errors and returns `[]` (or nothing), so a failure is read from the result.
+   * With `fallback` (only for 关联成功 / 换绑成功) a failure within 5 seconds of the first try is answered once more with
+   * a fixed short sentence; later failures may be timeouts where the message did go out.
+   */
+  private async qqReply(session: Session, text: string, fallback = false) {
+    const started = this.now
+    if (await this.trySend(session, h.text(text))) return
+    const group = session.isDirect ? '私聊' : `群 …${tail3(session.guildId ?? session.channelId)}`
+    this.logger.warn('QQ 回复没发出去（%s，QQ …%s）', group, tail3(session.userId))
+    if (!fallback || this.now - started > FALLBACK_WINDOW_MS) return
+    const content = session.isDirect ? [h.text(FALLBACK_TEXT)] : [h.at(session.userId!), h.text(` ${FALLBACK_TEXT}`)]
+    if (!(await this.trySend(session, content))) this.logger.warn('QQ 补发也没发出去（%s，QQ …%s）', group, tail3(session.userId))
+  }
+
+  /** Sent = at least one message id came back. A throw counts as a failure too (the steps after the reply must still run). */
+  private async trySend(session: Session, content: h.Fragment): Promise<boolean> {
     try {
-      await session.send(h.text(text))
-    } catch (error) {
-      this.logger.warn('QQ 回复失败：%s', errorText(error))
+      return !!(await session.send(content))?.length
+    } catch {
+      return false
     }
   }
 
@@ -405,14 +426,14 @@ export class LinkService {
       }
       case 'linked': {
         const name = await this.nameOf(outcome.kookId)
-        await this.qqReply(session, `✅ 已关联 KOOK 账号 ${name}。如果这不是你的 KOOK 账号，请联系管理员`)
+        await this.qqReply(session, `✅ 已关联 KOOK 账号 ${name}。如果这不是你的 KOOK 账号，请联系管理员`, true)
         await this.notifyKook(outcome.kookId, `✅ 已关联 QQ ${maskQq(outcome.qq)}`)
         await this.notifyChange({ kind: outcome.oldQq ? 'qq-changed' : 'created', kookId: outcome.kookId, oldQq: outcome.oldQq, newQq: outcome.qq, actor: 'qq' })
         return
       }
       case 'transferred': {
         const [newName, oldName] = await Promise.all([this.nameOf(outcome.kookId), this.nameOf(outcome.fromKookId)])
-        await this.qqReply(session, `✅ 已把这个 QQ 的关联从 KOOK 账号 ${oldName} 改到 ${newName}。如果这不是你的 KOOK 账号，请联系管理员`)
+        await this.qqReply(session, `✅ 已把这个 QQ 的关联从 KOOK 账号 ${oldName} 改到 ${newName}。如果这不是你的 KOOK 账号，请联系管理员`, true)
         await this.notifyKook(outcome.kookId, `✅ 已关联 QQ ${maskQq(outcome.qq)}`)
         await this.notifyKook(outcome.fromKookId, `你的 KOOK 账号和 QQ ${maskQq(outcome.qq)} 的关联已被转到别的 KOOK 账号；如果不是你本人操作，请联系管理员`)
         this.deps.hooks.alert(`⚠️ 换绑：QQ ${maskQq(outcome.qq)} 从 ${oldName} 转到了 ${newName}`)

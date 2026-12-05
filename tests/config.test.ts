@@ -58,6 +58,24 @@ describe('validateConfig', () => {
     expect(warnOnly.map((p) => p.key)).toEqual(expect.arrayContaining(['whitelist[0]', 'operators[0]', 'reportTo']))
   })
 
+  it('whitelistRoles 含「成员」或 roleMap 身份组：致命；写错的项只警告', () => {
+    const memberRole = makeConfig('https://a.example.com', { whitelistRoles: [TEST.memberRole] })
+    expect(fatal(memberRole).some((p) => p.key === 'whitelistRoles[0]' && /改成手动管理/.test(p.message))).toBe(true)
+    const mapped = makeConfig('https://a.example.com', { whitelistRoles: ['4000000099', TEST.roleB] })
+    expect(fatal(mapped).map((p) => p.key)).toEqual(['whitelistRoles[1]'])
+    const ok = makeConfig('https://a.example.com', { whitelistRoles: ['4000000099'], qqWhitelist: ['10001'] })
+    expect(validateConfig(ok)).toEqual([])
+    const warnOnly = validateConfig(makeConfig('https://a.example.com', { whitelistRoles: ['abc'], qqWhitelist: ['x'] }))
+    expect(warnOnly.every((p) => !p.fatal)).toBe(true)
+    expect(warnOnly.map((p) => p.key)).toEqual(['whitelistRoles[0]', 'qqWhitelist[0]'])
+    expect(toPolicyConfig(makeConfig('https://a.example.com', { whitelistRoles: ['abc', '4000000099'], qqWhitelist: ['x', '10001'] }))).toMatchObject({ whitelistRoles: ['4000000099'], qqWhitelist: ['10001'] })
+  })
+
+  it('whitelistRoles 含 0（全体成员）：致命', () => {
+    const zero = makeConfig('https://a.example.com', { whitelistRoles: ['0'] })
+    expect(fatal(zero).some((p) => p.key === 'whitelistRoles[0]' && /全体成员/.test(p.message))).toBe(true)
+  })
+
   it('配置错误里不会出现密钥', () => {
     const text = JSON.stringify(validateConfig(makeConfig('', { secret: 'super-secret-value' })))
     expect(text).not.toContain('super-secret-value')

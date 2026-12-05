@@ -154,15 +154,88 @@ describe('成员列表 / 身份组 / 单人', () => {
     expect(marked[0].isAdmin).toBe(true)
   })
 
+  it('listRoles：缺 meta.page_total 且本页没满 → 按一页处理；缺且满页 → 格式错误，不当成只有一页', async () => {
+    const { client, kook } = setup()
+    kook.internal.getGuildRoleList = async () => ({ items: [{ role_id: 1, name: 'a', permissions: 0 }] })
+    expect((await client.listRoles(GUILD)).map((r) => r.id)).toEqual(['1'])
+    kook.internal.getGuildRoleList = async () => ({ items: Array.from({ length: 50 }, (_, i) => ({ role_id: i + 1, name: 'a', permissions: 0 })) })
+    await expect(client.listRoles(GUILD)).rejects.toThrow('格式')
+    kook.internal.getGuildRoleList = async () => ({ items: 'x' }) as any
+    await expect(client.listRoles(GUILD)).rejects.toThrow('格式')
+  })
+
+  it('listChannels：分页读全；is_category 布尔和 0 / 1 都认；缺 page_total 的规则和 listRoles 一致', async () => {
+    const { client, kook } = setup()
+    const cat = kook.addChannel('A 内部', { category: true })
+    kook.addChannel('文字', { parentId: cat.id })
+    for (let i = 0; i < 60; i++) kook.addChannel(`c${i}`)
+    const all = await client.listChannels(GUILD)
+    expect(all).toHaveLength(62)
+    expect(kook.calling('getChannelList').map((c) => c.params.page)).toEqual([1, 2])
+    expect(all.find((c) => c.id === cat.id)).toMatchObject({ name: 'A 内部', isCategory: true, parentId: '' })
+    kook.internal.getChannelList = async () => ({ items: [{ id: '5', name: 'x', is_category: 1 }] })
+    expect(await client.listChannels(GUILD)).toEqual([{ id: '5', name: 'x', isCategory: true, parentId: '' }])
+    kook.internal.getChannelList = async () => ({ items: Array.from({ length: 50 }, (_, i) => ({ id: String(i + 1), name: 'x' })) })
+    await expect(client.listChannels(GUILD)).rejects.toThrow('格式')
+  })
+
+  it('createChannel：分类用 is_category=1；子频道带 parent_id，语音 type=2', async () => {
+    const { client, kook } = setup()
+    const cat = await client.createChannel(GUILD, 'A 内部', { category: true })
+    const text = await client.createChannel(GUILD, '文字', { parentId: cat.id })
+    const voice = await client.createChannel(GUILD, '语音 1', { parentId: cat.id, voice: true })
+    expect(kook.calling('createChannel').map((c) => c.params)).toEqual([
+      { guild_id: GUILD, name: 'A 内部', is_category: 1 },
+      { guild_id: GUILD, name: '文字', type: 1, parent_id: cat.id },
+      { guild_id: GUILD, name: '语音 1', type: 2, parent_id: cat.id },
+    ])
+    expect([cat.isCategory, text.isCategory, voice.isCategory]).toEqual([true, false, false])
+  })
+
+  it('setChannelRole：已有的覆盖直接 update；没有（KOOK 说不）就先 create 再 update；getChannelRoles 读回', async () => {
+    const { client, kook } = setup()
+    const ch = kook.addChannel('文字')
+    await client.setChannelRole(ch.id, { type: 'role_id', value: '0' }, 0, 2048)
+    expect(kook.calling('createChannelRole')).toHaveLength(0)
+    await client.setChannelRole(ch.id, { type: 'user_id', value: '1000000009' }, 2048, 0)
+    expect(kook.calling('createChannelRole')).toHaveLength(1)
+    expect(await client.getChannelRoles(ch.id)).toEqual({
+      roles: [{ id: '0', allow: 0, deny: 2048 }],
+      users: [{ id: '1000000009', allow: 2048, deny: 0 }],
+    })
+  })
+
+  it('setChannelRole：网络错误不当成「没有覆盖」，不去 create', async () => {
+    const { client, kook } = setup()
+    const ch = kook.addChannel('文字')
+    kook.fail('updateChannelRole', { code: 'ECONNRESET' })
+    await expect(client.setChannelRole(ch.id, { type: 'role_id', value: '0' }, 0, 2048)).rejects.toThrow()
+    expect(kook.calling('createChannelRole')).toHaveLength(0)
+  })
+
+  it('createRole：data 是对象或数组都能读；resetRole 把权限 / hoist / mentionable 设成 0', async () => {
+    const { client, kook } = setup()
+    const a = await client.createRole(GUILD, '[A]')
+    kook.rolesAsArray = true
+    const b = await client.createRole(GUILD, '[B]')
+    expect([a.name, b.name]).toEqual(['[A]', '[B]'])
+    expect(b.permissions).toBe(147643914)
+    await client.resetRole(GUILD, b.id)
+    expect(kook.calling('updateGuildRole')[0].params).toEqual({ guild_id: GUILD, role_id: Number(b.id), permissions: 0, hoist: 0, mentionable: 0 })
+    expect(kook.roles.get(Number(b.id))?.permissions).toBe(0)
+  })
+
   it('F7 getMember：单人查询没有 is_master，isMaster 一律 false；没有 roles 或 joined_at 为 0 / 缺失按「不在服务器」；getMasterId 读 master_id', async () => {
     const { client, kook } = setup()
     kook.addMember({ id: '1000000001', roles: [7], is_master: true })
     kook.addMember({ id: '1000000003', roles: [7], joined_at: 0 })
     kook.addMember({ id: '1000000004', roles: [7], joined_at: undefined })
+    kook.addMember({ id: '1000000005', roles: undefined })
     expect((await client.getMember(GUILD, '1000000001'))?.isMaster).toBe(false)
     expect((await client.listMembers(GUILD)).members.find((m) => m.id === '1000000001')?.isMaster).toBe(true)
     expect(await client.getMember(GUILD, '1000000003')).toBeNull()
     expect(await client.getMember(GUILD, '1000000004')).toBeNull()
+    expect(await client.getMember(GUILD, '1000000005')).toBeNull() // no roles: never a member with an empty role list
     expect(await client.getMember(GUILD, '1000000099')).toBeNull()
     expect(await client.getMasterId(GUILD)).toBe('1000000001')
     kook.masterId = ''

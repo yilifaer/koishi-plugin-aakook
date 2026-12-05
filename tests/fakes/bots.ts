@@ -50,6 +50,10 @@ export class FakeBot extends Bot {
   failSend = false
   /** Called for each send before it is recorded (tests can throw to simulate failures per target). */
   beforeSend: ((target: string, text: string) => void) | null = null
+  /** How many of the next sends are swallowed: nothing is recorded and `[]` comes back, like Koishi does for a failed send. */
+  emptySends = 0
+  /** Every send attempt, also the ones that failed. */
+  attempts = 0
   private counter = 0
 
   constructor(ctx: Context, platform: string, selfId: string, public internalApi: any = null) {
@@ -77,7 +81,12 @@ export class FakeBot extends Bot {
 
   private async record(kind: SentMessage['kind'], target: string, content: h.Fragment) {
     const flat = flatten(content)
+    this.attempts++
     this.beforeSend?.(target, flat.text)
+    if (this.emptySends > 0) {
+      this.emptySends--
+      return []
+    }
     if (this.failSend) throw new Error('send failed')
     // direct chats of the KOOK fake use channel ids like `chat-<userId>`: report them as private messages to <userId>
     const direct = /^(?:chat-|private:)(\d+)$/.exec(target)

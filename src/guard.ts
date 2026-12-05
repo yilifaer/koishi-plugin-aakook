@@ -5,19 +5,20 @@
 import { Context, Logger, Session, Universal } from 'koishi'
 import { AaClient, ApiFailure, describeFailure, ManagedGroup, Verdict } from './aa'
 import {
-  checkAaGroups, Config, ConfigProblem, GroupCheck, normalizedRoleMap, toPolicyConfig, validateConfig,
+  checkAaGroups, Config, ConfigProblem, corpChannelsOn, GroupCheck, normalizedCorpTemplate, normalizedRoleMap, toPolicyConfig, validateConfig,
 } from './config'
 import {
   escapeKmd, FailureLog, isExplicitRejection, KookClient, KookOfflineError, KookRunner, markAdmins, mentionKmd, sanitizeJoinedAt,
 } from './kook'
 import { buildCard } from './card'
+import { CorpAction, CorpChannelEntry, parseTicker, planCorp, planCorpChannels, renderCorpRoleName, tickerKey } from './corp'
 import { LinkService } from './link'
 import { makeDeliver, maskQq, Notifier } from './notifier'
-import { planBatch } from './policy'
+import { breakerThreshold, planBatch, whitelistHit } from './policy'
 import { kvKeys, newMemberRecord, Store } from './store'
 import { reasonShort, renderReminder } from './texts'
 import type {
-  GroupResult, GuardControl, HoldState, KookApi, KookMember, KookRole, LinkChange, LinkRecord, MemberRecord,
+  GroupResult, GuardControl, HoldState, KookApi, KookChannel, KookMember, KookRole, LinkChange, LinkRecord, MemberRecord,
   PersonInput, PersonPlan, PlanResult, PlanSource, StoredResult,
 } from './types'
 import { chunk, errorText, formatBeijing, kookTag, normalizeKookId } from './util'
@@ -36,6 +37,26 @@ const NAME_FRESH_MS = 10 * MIN
 const REPORT_PROBLEM_LINES = 15
 const SAVE_EVERY = 10
 const NOTE_KEEP_MS = 30 * DAY
+/** Corp roles: at most this many new roles per run; the rest wait for the next one. */
+const CORP_CREATES_PER_RUN = 10
+/** KOOK allows 100 roles per server: from this many on no corp role is made any more. */
+const CORP_ROLE_STOP_AT = 95
+/** The "name card format changed?" check needs at least this many qualified people in one patrol, else it is just noise. */
+const CORP_FORMAT_MIN_ALLOW = 10
+/** Corp roles made by events / ticks (not a patrol): at most this many in 24 hours; the rest wait for a patrol. */
+const CORP_EVENT_CREATES_PER_DAY = 10
+/** Corp channel groups (军团分组): at most this many new groups per patrol; the rest wait for the next one. */
+const CORP_GROUPS_PER_RUN = 3
+/** A half-made group is finished over at most this many later patrols, then it is left alone and ops are told. */
+const CORP_GROUP_REPAIRS = 3
+/** KOOK permission bit 11: see the text / voice channels. */
+const CHANNEL_VIEW = 2048
+/**
+ * KOOK permission bits that manage something (admin, server, roles, channels, invite, kick, ban, messages, nicknames, ...).
+ * A corp role holding any of them is never given out or taken back by the plugin.
+ */
+const CORP_MANAGE_BITS = [1, 2, 4, 16, 32, 64, 128, 256, 1024, 8192, 65536, 16777216, 33554432, 67108864]
+const corpRolePrivileged = (role: KookRole) => role.isAdmin || CORP_MANAGE_BITS.some((bit) => Math.floor(role.permissions / bit) % 2 === 1)
 
 const PING_TEXT = '机器人没法私聊你。请在服务器任意频道发送「绑定」拿验证码，再用你自己的 QQ 在联盟 QQ 群里发出；限期内没有完成会被移出服务器。发送「状态」查看详情。'
 
@@ -81,6 +102,16 @@ export interface ExecStats {
   problems: string[]
   /** AA "cannot tell" notes, once per (person, reason) a day: patrol summary and log only. */
   notes: string[]
+  /** Corp roles (军团身份组): given / taken back / newly made (in report mode: would be). */
+  corpGrants: number
+  corpRevokes: number
+  corpCreates: number
+  /** Corp channel groups newly made (in report mode: would be). */
+  corpGroups: number
+  /** Corp tickers whose role was not made this run (limit per run); they are retried next round. */
+  corpDeferred: Set<string>
+  /** Corp tickers whose role must not be made, claimed or given this run (blocked, deferred or unsafe); asked once per run. */
+  corpSkip: Set<string>
   /** New write failures (first time recorded): the only lines pushed to ops outside a patrol. */
   alerts: string[]
   /** The round was cut short (KOOK offline). */
@@ -94,6 +125,15 @@ interface RunOptions {
   listComplete?: boolean
 }
 
+/** Corp roles for one `execute` call: the mapping as it is now and what to do per person. */
+interface CorpRun {
+  source: PlanSource
+  mapping: Record<string, string>
+  actions: Map<string, CorpAction>
+  /** Role changes were held back this run (name card format / too many takebacks): no new groups either. */
+  held?: boolean
+}
+
 interface RunOutcome {
   ran: boolean
   /** The member group could not be asked (events must not move their cursor then). */
@@ -103,7 +143,10 @@ interface RunOutcome {
   people: number
 }
 
-const emptyStats = (): ExecStats => ({ grants: 0, revokes: 0, nicknames: 0, kicks: 0, reminders: 0, problems: [], notes: [], alerts: [], aborted: false })
+export const emptyStats = (): ExecStats => ({
+  grants: 0, revokes: 0, nicknames: 0, kicks: 0, reminders: 0, corpGrants: 0, corpRevokes: 0, corpCreates: 0, corpGroups: 0, corpDeferred: new Set(), corpSkip: new Set(),
+  problems: [], notes: [], alerts: [], aborted: false,
+})
 const unknownResult = (reason: string): GroupResult => ({ decision: 'unknown', reason, card: null })
 
 function toResult(verdict: Verdict): GroupResult {
@@ -159,6 +202,7 @@ export class Guard implements GuardControl {
   private roleCache: { at: number; roles: KookRole[] } | null = null
   private failures = new FailureLog()
   private failuresSnapshot = ''
+  private corpGroupReset = false
   private notesSeen: Record<string, number> | null = null
   private master: { id: string; at: number } | null = null
   private notesDirty = false
@@ -173,6 +217,14 @@ export class Guard implements GuardControl {
   private deferred = new Map<string, number>()
   private names = new Map<string, { text: string; at: number }>()
   private lastPatrolText = ''
+  /** Corp tickers whose role is being made right now (one creation per ticker at a time). */
+  private corpCreating = new Map<string, Promise<string | null>>()
+  /** Serialises changes of the stored corp mapping. */
+  private corpMapChain: Promise<unknown> = Promise.resolve()
+  /** Corp roles are made / claimed one after the other (the role count and the 95 limit stay right). */
+  private corpMakeChain: Promise<unknown> = Promise.resolve()
+  /** When roles were made by a non-patrol path (last 24 hours). */
+  private corpEventCreates: number[] = []
 
   constructor(private ctx: Context, private config: Config, private options: GuardOptions = {}) {
     this.logger = ctx.logger('aakook')
@@ -615,7 +667,9 @@ export class Guard implements GuardControl {
         hold: hold ?? null, activeSince: activeSince ?? null, enforceSince: enforceSince ?? null, resumedAt: resumedAt ?? null, guildId,
       },
     })
-    const stats = await this.execute(result, { source, now, members: listing.members, inputs, links: current, hold: hold ?? null })
+    const stats = await this.execute(result, {
+      source, now, members: listing.members, inputs, links: current, hold: hold ?? null, memberCount: options.memberCount ?? storedCount ?? null,
+    })
     return { ran: true, aaFailed: judgement.memberFailed, result, stats, people: result.counts.people }
   }
 
@@ -714,7 +768,7 @@ export class Guard implements GuardControl {
 
   private async execute(result: PlanResult, c: {
     source: PlanSource; now: number; members: Map<string, KookMember>; inputs: Map<string, PersonInput>
-    links: Map<string, LinkRecord>; hold: HoldState | null
+    links: Map<string, LinkRecord>; hold: HoldState | null; memberCount: number | null
   }): Promise<ExecStats> {
     const { store, config } = this
     const guildId = config.guildId
@@ -743,6 +797,7 @@ export class Guard implements GuardControl {
 
     const api = this.kookApi()
     const canWrite = !!api && (mode === 'sync' || mode === 'enforce')
+    const corp = await this.prepareCorp(result, c, stats, canWrite)
     const toSave = new Map<string, MemberRecord>()
     const unsaved = new Set<string>()
     const pings = new Map<string, 'new' | 'last'>()
@@ -784,6 +839,11 @@ export class Guard implements GuardControl {
         if (plan.grant.length) stats.grants += plan.grant.length
         if (plan.revoke.length) stats.revokes += plan.revoke.length
         if (plan.nickname !== null) stats.nicknames++
+        const wouldCorp = corp?.actions.get(plan.kookId)
+        if (wouldCorp) {
+          if (wouldCorp.grant) stats.corpGrants++
+          stats.corpRevokes += wouldCorp.revoke.length
+        }
         await flush()
         continue
       }
@@ -824,6 +884,8 @@ export class Guard implements GuardControl {
         const ok = await this.attempt(plan.kookId, tag, 'nickname', nickname, '改昵称', stats, () => api!.setNickname(guildId, plan.kookId, nickname))
         if (ok) stats.nicknames++
       }
+      const corpAction = corp?.actions.get(plan.kookId)
+      if (corp && corpAction) await this.applyCorp(corpAction, plan, tag, stats, corp)
       if (plan.countdown === 'started') await store.audit('countdown-start', plan.kookId, qq, `${record.deadlineWhy}，到期 ${record.deadline ? formatBeijing(record.deadline) : ''}`, 'bot')
       else if (plan.countdown === 'cleared') await store.audit('countdown-clear', plan.kookId, qq, '合格，倒计时清除', 'bot')
       else if (plan.countdown === 'extended') await store.audit('countdown-extend', plan.kookId, qq, `顺延到 ${record.deadline ? formatBeijing(record.deadline) : ''}`, 'bot')
@@ -872,6 +934,10 @@ export class Guard implements GuardControl {
       }
     }
 
+    if (corp && !this.stopped() && !stats.aborted) await this.prepareCorpChannels(result, c, corp, stats)
+    if (stats.corpDeferred.size) {
+      stats.problems.push(`还有 ${stats.corpDeferred.size} 个军团身份组留到下一轮再建（每轮最多新建 ${CORP_CREATES_PER_RUN} 个）：${[...stats.corpDeferred].map((t) => `[${t}]`).join('、')}`)
+    }
     await this.saveFailures()
     await this.saveNotes()
     // outside a patrol only new write failures are pushed; everything else is in the next patrol summary
@@ -925,14 +991,18 @@ export class Guard implements GuardControl {
       stats.problems.push(`${tag}：踢人前确认失败，这次不踢（${errorText(error)}）`)
       return false
     }
-    if (!view) return false // already gone
-    const whitelisted = toPolicyConfig(this.config).whitelist.includes(plan.kookId)
-    if (view.isMaster || view.isAdmin || view.isBot || whitelisted) {
-      this.logger.warn('%s：踢人前确认发现是受保护的人，不踢', tag)
+    if (!view) {
+      // getMember also returns null when KOOK sends no roles for the person: either way nobody is kicked on a guess
+      this.logger.info('%s：踢人前读不到成员或身份组（已离开，或 KOOK 没给身份组），不踢', tag)
       return false
     }
     // the link is read once more: someone who linked (or changed QQ) after the judgement is not kicked on old facts
     const nowLink = await this.store.linkByKook(plan.kookId)
+    const hit = whitelistHit(toPolicyConfig(this.config), plan.kookId, view.roles, nowLink?.qq ?? null)
+    if (view.isMaster || view.isAdmin || view.isBot || hit) {
+      this.logger.warn('%s：踢人前确认发现是受保护的人%s，不踢', tag, hit ? `（白名单：${hit.kind === 'kook' ? 'KOOK ID' : hit.kind === 'role' ? '身份组' : 'QQ'}）` : '')
+      return false
+    }
     if ((nowLink?.qq ?? '') !== qq) {
       this.logger.info('%s：踢人前发现关联变了，不踢，留给下一轮', tag)
       return false
@@ -942,6 +1012,685 @@ export class Guard implements GuardControl {
     // people released from a hold are not counted by the breaker again (kickPerHour still counts every kick)
     if (ok) await this.store.audit(record.releasedKick ? 'kick-released' : 'kick', plan.kookId, qq, `到期未通过（${record.deadlineWhy}，${reasonShort(record.reason || 'NOT_LINKED')}）`, 'bot')
     return ok
+  }
+
+  // ---------------------------------------------------------------- corp roles (军团身份组)
+
+  private async readCorpMap(): Promise<Record<string, string>> {
+    const stored = (await this.store.getKv<Record<string, string>>(kvKeys.corpRoles(this.config.guildId))) ?? {}
+    const map: Record<string, string> = {}
+    for (const [ticker, id] of Object.entries(stored)) {
+      const roleId = normalizeKookId(id)
+      if (ticker && roleId) map[ticker] = roleId
+    }
+    return map
+  }
+
+  /** Change the stored mapping one change at a time (read, change, write), so two tickers never overwrite each other. */
+  private updateCorpMap(change: (map: Record<string, string>) => void): Promise<Record<string, string>> {
+    const result = this.corpMapChain.then(async () => {
+      const map = await this.readCorpMap()
+      change(map)
+      await this.store.setKv(kvKeys.corpRoles(this.config.guildId), map)
+      return map
+    })
+    this.corpMapChain = result.catch(() => undefined)
+    return result
+  }
+
+  /** Role ids the plugin manages in other ways (never claimed as a corp role). */
+  private otherManagedRoleIds(): Set<string> {
+    const policy = toPolicyConfig(this.config)
+    return new Set([policy.memberRoleId, ...policy.roleMap.map((e) => e.roleId), ...policy.whitelistRoles, '0'])
+  }
+
+  /**
+   * Decide the corp role work of one `execute` call: read the mapping, drop mapped roles that are gone (patrol only: the
+   * role list is read again to be sure, and a big "everything vanished" is not believed), leave out mapped roles that
+   * became unsafe, work out per person what to give / take back, and stop everything (alert) when the AA name card
+   * format looks changed or too many corp roles would be taken back at once. Null = corp roles are off or could not be prepared.
+   * In report mode nothing is written; the counts and the lines about roles that would be made / claimed go into `stats`.
+   */
+  private async prepareCorp(result: PlanResult, c: { source: PlanSource; members: Map<string, KookMember>; inputs: Map<string, PersonInput>; memberCount: number | null }, stats: ExecStats, canWrite: boolean): Promise<CorpRun | null> {
+    const { config } = this
+    if (!config.corpRoles) return null
+    const report = config.mode === 'report'
+    if (!report && !canWrite) return null
+    let roles: KookRole[]
+    try {
+      roles = await this.getRoles()
+    } catch (error) {
+      this.logger.warn('军团身份组：读取身份组列表失败，这一轮不处理：%s', errorText(error))
+      stats.problems.push(`军团身份组：读取身份组列表失败（${errorText(error)}），这一轮没有处理`)
+      return null
+    }
+    let mapping = await this.readCorpMap()
+    if (c.source === 'patrol') {
+      const missing = (list: KookRole[]) => Object.entries(mapping).filter(([, id]) => !list.some((r) => r.id === id))
+      let gone = missing(roles)
+      if (gone.length) {
+        // the list may have been read before a role was made (events run during a patrol): look again before believing it
+        try {
+          roles = await this.getRoles(true)
+        } catch (error) {
+          this.logger.warn('军团身份组：再读身份组列表失败，这一轮不处理：%s', errorText(error))
+          stats.problems.push(`军团身份组：读取身份组列表失败（${errorText(error)}），这一轮没有处理`)
+          return null
+        }
+        gone = missing(roles)
+      }
+      const total = Object.keys(mapping).length
+      const listLooksWrong = gone.length > 0 && (!roles.some((r) => r.id === String(config.memberRoleId)) || (gone.length > 2 && gone.length * 5 > total))
+      if (listLooksWrong) {
+        const text = `⚠️ 军团身份组：映射里 ${total} 个身份组有 ${gone.length} 个在服务器的身份组列表里找不到，像是身份组列表不全，没有清理映射，这些军团身份组本轮也不发放；如果真的是被删了，请手动清掉映射`
+        this.board.raise('corp-roles-list', text)
+        stats.problems.push(text)
+        for (const [ticker] of gone) stats.corpSkip.add(ticker)
+        mapping = Object.fromEntries(Object.entries(mapping).filter(([ticker]) => !stats.corpSkip.has(ticker)))
+      } else {
+        this.board.resolve('corp-roles-list', '身份组列表')
+        if (gone.length) {
+          for (const [ticker, id] of gone) this.logger.warn('军团身份组 [%s]（%s）在服务器里已不存在，从映射里移除，需要时会重建', ticker, id)
+          mapping = await this.updateCorpMap((map) => { for (const [ticker] of gone) delete map[ticker] })
+        }
+      }
+    }
+    // mapped roles that must not be touched any more: now used as the member / roleMap / whitelist role, or given management rights
+    const managed = this.otherManagedRoleIds()
+    for (const [ticker, id] of Object.entries(mapping)) {
+      const role = roles.find((r) => r.id === id)
+      const reason = managed.has(id) ? '它现在被用作「成员」/ roleMap / 白名单身份组' : role && corpRolePrivileged(role) ? '它现在有管理类权限' : ''
+      if (reason) {
+        const text = `⚠️ 军团身份组 [${ticker}]（${id}）：${reason}，权限不是 0 的军团身份组不会再发放或收回；请检查它`
+        this.board.raise(`corp-unsafe:${ticker}`, text)
+        stats.problems.push(text)
+        stats.corpSkip.add(ticker)
+      } else {
+        this.board.resolve(`corp-unsafe:${ticker}`, `军团身份组 [${ticker}]`)
+      }
+    }
+    mapping = Object.fromEntries(Object.entries(mapping).filter(([ticker]) => !stats.corpSkip.has(ticker)))
+    const memberRoleId = String(config.memberRoleId)
+    const people = result.people
+      .filter((plan) => plan.outcome !== 'absent' && !plan.kick)
+      .flatMap((plan) => {
+        const member = c.members.get(plan.kookId)
+        const input = c.inputs.get(plan.kookId)
+        if (!member || member.isBot || !input) return []
+        const verdict = input.memberResult
+        // not linked and losing the member role in this very run: counts as "no" (else the corp role would outlive the member role)
+        const unlinkedRevoked = input.qq === null && plan.revoke.map(String).includes(memberRoleId)
+        // linked once, no link now, and the member role is already gone (taken back earlier): the corp role must not outlive it either.
+        // Someone who never had a link, and protected people (whose roles are left alone without an AA answer), stay untouched.
+        const lostMember = input.qq === null && plan.outcome !== 'protected' && plan.record.everLinked && !member.roles.map(String).includes(memberRoleId)
+        return [{ kookId: plan.kookId, roles: member.roles, decision: verdict?.decision ?? (unlinkedRevoked || lostMember ? 'deny' as const : 'unknown' as const), card: verdict?.card ?? null }]
+      })
+    const plan = planCorp(people, mapping)
+    const withheld = new Set(result.people.filter((p) => p.withheld.includes('breaker-revoke')).map((p) => p.kookId))
+    const actions = new Map(plan.actions.map((a) => [a.kookId, withheld.has(a.kookId) ? { ...a, revoke: [] } : a]))
+
+    // 1. the name card format changed? (only a full patrol sees enough people)
+    const formatBroken = c.source === 'patrol' && plan.allowCount >= CORP_FORMAT_MIN_ALLOW && plan.unparsedCount * 2 > plan.allowCount
+    if (formatBroken) {
+      const text = `⚠️ AA 名片格式可能变了：合格成员 ${plan.allowCount} 人里有 ${plan.unparsedCount} 人读不到军团简称，本轮军团身份组都没有动`
+      this.board.raise('corp-format', text)
+      stats.problems.push(text)
+    } else if (c.source === 'patrol') {
+      this.board.resolve('corp-format', '军团简称')
+    }
+    // 2. too many corp roles to take back at once? (same threshold as the breaker)
+    const revokeCount = [...actions.values()].filter((a) => a.revoke.length > 0).length
+    const threshold = c.memberCount === null ? Math.max(1, config.breakerCount) : breakerThreshold(c.memberCount, toPolicyConfig(config))
+    const tooMany = revokeCount > threshold
+    if (tooMany) {
+      const text = `⚠️ 军团身份组收回熔断：本轮有 ${revokeCount} 人要收回军团身份组，阈值 ${threshold}，本轮军团身份组都没有动；如果是真的（例如军团合并），调大 breakerCount 或 breakerPercent 后再巡检`
+      this.board.raise('corp-revoke', text)
+      stats.problems.push(text)
+    } else if (c.source === 'patrol') {
+      this.board.resolve('corp-revoke', '军团身份组收回')
+    }
+    if (formatBroken || tooMany) return { source: c.source, mapping, actions: new Map(), held: true }
+
+    if (report) this.reportCorp(actions, people, mapping, roles, managed, stats)
+    return { source: c.source, mapping, actions }
+  }
+
+  /** Report mode: say what sync would do about roles (claim a same-name role, make a new one, hit the limit). */
+  private reportCorp(actions: Map<string, CorpAction>, people: Array<{ roles: string[]; decision: 'allow' | 'deny' | 'unknown'; card: string | null }>, mapping: Record<string, string>, roles: KookRole[], managed: Set<string>, stats: ExecStats) {
+    const mappedIds = new Set(Object.values(mapping))
+    const wouldMake: string[] = []
+    const blocked: string[] = []
+    let capped = 0
+    let total = roles.length
+    const seen = new Set<string>()
+    for (const action of actions.values()) {
+      const ticker = action.grant
+      if (!ticker || mapping[ticker] || stats.corpSkip.has(ticker) || seen.has(ticker)) continue
+      seen.add(ticker)
+      const name = renderCorpRoleName(this.config.corpRoleName, ticker)
+      const same = roles.find((r) => r.name === name && !managed.has(r.id) && !mappedIds.has(r.id))
+      if (same) {
+        if (corpRolePrivileged(same) || same.permissions !== 0) {
+          blocked.push(ticker)
+          continue
+        }
+        const holders = people.filter((p) => p.roles.includes(same.id))
+        const losing = holders.filter((p) => {
+          if (p.decision === 'deny') return true
+          const own = p.decision === 'allow' ? parseTicker(p.card) : null
+          return own !== null && tickerKey(own) !== ticker
+        })
+        stats.problems.push(`将沿用身份组 [${ticker}]（现有 ${holders.length} 人持有，其中 ${losing.length} 人不属于该军团或不合格，之后会被收回）`)
+        continue
+      }
+      if (total >= CORP_ROLE_STOP_AT) {
+        capped++
+        continue
+      }
+      total++
+      wouldMake.push(ticker)
+    }
+    stats.corpCreates += wouldMake.length
+    if (wouldMake.length) {
+      const shown = wouldMake.slice(0, CORP_CREATES_PER_RUN).map((t) => `[${t}]`).join('、')
+      stats.problems.push(`将建身份组 ${shown}${wouldMake.length > CORP_CREATES_PER_RUN ? `等 ${wouldMake.length} 个（每轮最多新建 ${CORP_CREATES_PER_RUN} 个）` : ''}`)
+    }
+    if (blocked.length) stats.problems.push(`同名身份组有权限，不会沿用也不会新建：${blocked.map((t) => `[${t}]`).join('、')}；请改名，或把它的权限清成 0`)
+    if (capped) stats.problems.push(`服务器身份组已有 ${roles.length} 个，另有 ${capped} 个军团身份组因接近 KOOK 上限（${CORP_ROLE_STOP_AT}）不会新建`)
+  }
+
+  /** Take back old corp roles, then give the right one (made first when it does not exist yet). */
+  private async applyCorp(action: CorpAction, plan: PersonPlan, tag: string, stats: ExecStats, corp: CorpRun) {
+    const { guildId } = this.config
+    const api = this.kookClient
+    const label = (roleId: string) => {
+      const ticker = Object.entries(corp.mapping).find(([, id]) => id === roleId)?.[0]
+      return ticker ? `军团身份组「${ticker}」` : `军团身份组 ${roleId}`
+    }
+    let target: string | null = null
+    if (action.grant) {
+      target = corp.mapping[action.grant] ?? (await this.ensureCorpRole(action.grant, stats, corp.source))
+      if (target) corp.mapping[action.grant] = target
+      // the new role cannot be had now (limit, failure): keep the old corp roles until it can be given in one go
+      else return
+    }
+    for (const roleId of action.revoke) {
+      const ok = await this.attempt(plan.kookId, tag, `revoke:${roleId}`, 'revoke', `收回${label(roleId)}`, stats, () => api.revokeRole(guildId, plan.kookId, roleId))
+      if (ok) stats.corpRevokes++
+    }
+    if (target) {
+      const roleId = target
+      const ok = await this.attempt(plan.kookId, tag, `grant:${roleId}`, 'grant', `给${label(roleId)}`, stats, () => api.grantRole(guildId, plan.kookId, roleId))
+      if (ok) stats.corpGrants++
+    }
+  }
+
+  /** The role id for a corp ticker: from the mapping, a same-name role claimed, or a new one. Null when it cannot be had now. */
+  private ensureCorpRole(ticker: string, stats: ExecStats, source: PlanSource = 'patrol'): Promise<string | null> {
+    if (stats.corpSkip.has(ticker)) return Promise.resolve(null)
+    const running = this.corpCreating.get(ticker)
+    if (running) return running
+    const made = this.corpMakeChain.then(() => this.makeCorpRole(ticker, stats, source)).finally(() => this.corpCreating.delete(ticker))
+    this.corpMakeChain = made.catch(() => undefined)
+    this.corpCreating.set(ticker, made)
+    return made
+  }
+
+  private async makeCorpRole(ticker: string, stats: ExecStats, source: PlanSource): Promise<string | null> {
+    const { config } = this
+    const existing = (await this.readCorpMap())[ticker]
+    if (existing) return stats.corpSkip.has(ticker) ? null : existing
+    if (this.stopped() || stats.aborted) return null
+    const name = renderCorpRoleName(config.corpRoleName, ticker)
+    let roles: KookRole[]
+    try {
+      // always a fresh list: a role made by hand a minute ago, or made by a request that timed out, must be found (not made twice)
+      roles = await this.getRoles(true)
+    } catch (error) {
+      this.logger.warn('军团身份组 [%s]：读取身份组列表失败：%s', ticker, errorText(error))
+      stats.problems.push(`军团身份组 [${ticker}]：读取身份组列表失败（${errorText(error)}），下一轮再试`)
+      stats.corpSkip.add(ticker)
+      return null
+    }
+    // a role with exactly this name is used as it is (claimed), unless the plugin manages it in another way or it has any permission
+    const managed = this.otherManagedRoleIds()
+    for (const id of Object.values(await this.readCorpMap())) managed.add(id)
+    const claim = roles.find((r) => r.name === name && !managed.has(r.id))
+    if (claim) {
+      if (claim.permissions !== 0 || corpRolePrivileged(claim)) {
+        const text = `⚠️ 军团身份组 [${ticker}]：服务器里已有同名身份组「${name}」，但它有权限${claim.isAdmin ? '（含管理员权限）' : ''}，同名身份组有权限不能沿用；请改名，或把它的权限清成 0，之后会自动处理`
+        this.board.raise(`corp-claim:${ticker}`, text)
+        stats.problems.push(text)
+        stats.corpSkip.add(ticker)
+        return null
+      }
+      this.board.resolve(`corp-claim:${ticker}`, `军团身份组 [${ticker}]`)
+      await this.updateCorpMap((map) => { map[ticker] = claim.id })
+      this.logger.info('军团身份组 [%s]：沿用服务器里已有的同名身份组 %s', ticker, claim.id)
+      return claim.id
+    }
+    if (source !== 'patrol') {
+      // events and ticks may only make a few roles a day: a wrong card format would otherwise fill the server with junk roles
+      const dayAgo = this.now() - 24 * HOUR
+      this.corpEventCreates = this.corpEventCreates.filter((at) => at > dayAgo)
+      if (this.corpEventCreates.length >= CORP_EVENT_CREATES_PER_DAY) {
+        stats.corpDeferred.add(ticker)
+        stats.corpSkip.add(ticker)
+        return null
+      }
+    }
+    if (stats.corpCreates >= CORP_CREATES_PER_RUN) {
+      stats.corpDeferred.add(ticker)
+      stats.corpSkip.add(ticker)
+      return null
+    }
+    if (roles.length >= CORP_ROLE_STOP_AT) {
+      const text = `⚠️ 服务器身份组已有 ${roles.length} 个（KOOK 上限 100），不再新建军团身份组 [${ticker}]；请清理不用的身份组`
+      this.board.raise('corp-limit', text)
+      stats.problems.push(text)
+      stats.corpSkip.add(ticker)
+      return null
+    }
+    this.board.resolve('corp-limit', '身份组数量')
+    let created: KookRole | null = null
+    const ok = await this.attempt('corp', '军团身份组', `create:${ticker}`, ticker, `新建身份组「${name}」`, stats, async () => {
+      const role = await this.kookClient.createRole(config.guildId, name)
+      created = role
+      // KOOK gives a new role its default permissions (not 0): clear them before anyone gets the role
+      try {
+        await this.kookClient.resetRole(config.guildId, role.id)
+      } catch (error) {
+        if (error instanceof KookOfflineError) throw error
+        throw new Error(`身份组「${name}」已建（${role.id}）但没能把权限设成 0：${errorText(error)}；没有发放，请手动把它的权限清成 0 或删掉`)
+      }
+    })
+    if (!ok || !created) {
+      stats.corpSkip.add(ticker)
+      return null
+    }
+    const role: KookRole = created
+    // read the list again: only a role that really has permissions 0 is recorded and given out
+    let seen: KookRole | undefined
+    try {
+      seen = (await this.getRoles(true)).find((r) => r.id === role.id)
+    } catch (error) {
+      this.logger.warn('军团身份组 [%s]：确认新身份组权限时读取列表失败：%s', ticker, errorText(error))
+    }
+    if (!seen || seen.permissions !== 0) {
+      const text = `⚠️ 军团身份组 [${ticker}]：新建的身份组「${name}」（${role.id}）读回的权限不是 0（或读不到），没有发放；请手动把它的权限清成 0 或删掉它`
+      this.board.raise(`corp-claim:${ticker}`, text)
+      stats.problems.push(text)
+      stats.alerts.push(text)
+      stats.corpSkip.add(ticker)
+      return null
+    }
+    await this.updateCorpMap((map) => { map[ticker] = role.id })
+    if (source !== 'patrol') this.corpEventCreates.push(this.now())
+    stats.corpCreates++
+    await this.store.audit('corp-create', '', '', `新建军团身份组「${name}」（${role.id}）`, 'bot')
+    return role.id
+  }
+
+  // ---------------------------------------------------------------- corp channel groups (军团分组)
+
+  private async readCorpChannels(): Promise<Record<string, CorpChannelEntry>> {
+    const stored = (await this.store.getKv<Record<string, CorpChannelEntry>>(kvKeys.corpChannels(this.config.guildId))) ?? {}
+    const entries: Record<string, CorpChannelEntry> = {}
+    for (const [ticker, entry] of Object.entries(stored)) {
+      if (ticker && entry && typeof entry.categoryId === 'string' && (entry.categoryId || entry.pending)) entries[ticker] = { ...entry, channelIds: entry.channelIds ?? {}, secured: entry.secured ?? [] }
+    }
+    return entries
+  }
+
+  private corpGroupSummary(entries: CorpChannelEntry[]): string {
+    const live = entries.filter((e) => !e.deleted && e.categoryId)
+    const parts = [`已建 ${live.filter((e) => e.done).length} 个`]
+    const unfinished = live.filter((e) => !e.done && !e.stopped).length
+    const stopped = live.filter((e) => e.stopped).length
+    if (unfinished) parts.push(`没建全 ${unfinished} 个`)
+    if (stopped) parts.push(`已停止补建 ${stopped} 个`)
+    const gone = entries.filter((e) => e.deleted).length
+    if (gone) parts.push(`已被删除 ${gone} 个`)
+    return parts.join('｜')
+  }
+
+  /** Linked members per ticker who hold the corp role now or are about to (this run's decision). */
+  private corpHolders(result: PlanResult, c: { members: Map<string, KookMember>; inputs: Map<string, PersonInput> }, corp: CorpRun): Record<string, number> {
+    const byRole = new Map(Object.entries(corp.mapping).map(([ticker, id]) => [id, ticker]))
+    const holders: Record<string, number> = {}
+    for (const plan of result.people) {
+      const member = c.members.get(plan.kookId)
+      const input = c.inputs.get(plan.kookId)
+      if (!member || member.isBot || !input || input.qq === null || plan.kick) continue
+      const action = corp.actions.get(plan.kookId)
+      const tickers = new Set<string>()
+      for (const id of member.roles) {
+        const ticker = byRole.get(id)
+        if (ticker && !action?.revoke.includes(id)) tickers.add(ticker)
+      }
+      if (action?.grant) tickers.add(action.grant)
+      for (const ticker of tickers) holders[ticker] = (holders[ticker] ?? 0) + 1
+    }
+    return holders
+  }
+
+  /** A "no" from KOOK on a channel call most likely means the bot lacks a permission: say which. */
+  private async channelCall<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (error) {
+      if (isExplicitRejection(error)) throw new Error(`${errorText(error)}（请给机器人的身份组开「频道管理」和「管理角色权限」）`)
+      throw error
+    }
+  }
+
+  /**
+   * Corp channel groups: one category per corp (hidden from everyone but the corp role and the bot) with the template's
+   * channels in it. Patrol only. Never deletes anything. In report mode it only says what would be made.
+   * Nothing is written when the channel list could not be read (an unreadable list is not "the owner deleted it").
+   * While the bot cannot set permissions (or a group is not hidden yet) no new group is made: a new category is
+   * visible to everybody until its permissions are set.
+   */
+  private async prepareCorpChannels(result: PlanResult, c: { source: PlanSource; members: Map<string, KookMember>; inputs: Map<string, PersonInput> }, corp: CorpRun, stats: ExecStats) {
+    const { config } = this
+    if (!corpChannelsOn(config) || c.source !== 'patrol' || !normalizedCorpTemplate(config).length) return
+    const guildId = config.guildId
+    const report = config.mode === 'report'
+    const holders = this.corpHolders(result, c, corp)
+    const exclude = new Set(config.corpChannelExclude.map((t) => tickerKey(String(t).trim())).filter(Boolean))
+    const entries = await this.readCorpChannels()
+    const wanted = Object.keys(corp.mapping).some((t) => !exclude.has(t) && !(t in entries) && (holders[t] ?? 0) >= config.corpChannelMinMembers)
+    const list = (tickers: string[]) => tickers.map((t) => `[${t}]`).join('、')
+    if (corp.held) {
+      // the corp roles were not touched this run (some may still sit on people who should not have them): a private group now would show them its content
+      if (wanted) stats.problems.push('军团分组：这一轮军团身份组没有动（名片格式或收回熔断），不新建分组')
+      return
+    }
+    if (!wanted && !Object.keys(entries).length) return
+    let channels
+    try {
+      channels = await this.kookClient.listChannels(guildId)
+    } catch (error) {
+      if (error instanceof KookOfflineError) this.kookWasOffline = true
+      this.logger.warn('军团分组：读取频道列表失败，这一轮不处理：%s', errorText(error))
+      stats.problems.push(`军团分组：读取频道列表失败（${errorText(error)}），这一轮没有处理`)
+      return
+    }
+    const save = () => this.store.setKv(kvKeys.corpChannels(guildId), entries)
+    let changed = false
+    // a category that was asked for but whose answer was lost: found again by its name and finished as our own
+    for (const [ticker, entry] of Object.entries(entries)) {
+      if (entry.categoryId || !entry.pending) continue
+      const claimed = new Set(Object.values(entries).map((e) => e.categoryId))
+      const found = channels.find((ch) => ch.isCategory && ch.name === entry.pending!.name && !claimed.has(ch.id))
+      if (found) {
+        entry.categoryId = found.id
+        entry.done = false
+        this.logger.info('军团分组 [%s]：上一轮建分类没收到答复，在频道列表里找到了（%s），按自己建的补完权限', ticker, found.id)
+      } else delete entries[ticker]
+      delete entry.pending
+      changed = true
+    }
+    if (!report) {
+      for (const [ticker, entry] of Object.entries(entries)) {
+        if (entry.deleted || entry.adopted || !entry.roleId || !corp.mapping[ticker] || entry.roleId === corp.mapping[ticker]) continue
+        // the corp role was made again (the owner deleted it): the overwrites still name the old id
+        entry.roleId = corp.mapping[ticker]
+        entry.done = false
+        entry.stopped = false
+        entry.attempts = 0
+        entry.secured = []
+        changed = true
+        this.logger.warn('军团分组 [%s]：军团身份组换了新的，分组的权限按新身份组重设', ticker)
+        stats.problems.push(`军团分组 [${ticker}]：军团身份组换了新的，分组的权限会按新身份组重设`)
+      }
+      if (this.corpGroupReset) {
+        this.corpGroupReset = false
+        for (const entry of Object.values(entries)) {
+          if (entry.stopped || entry.attempts) {
+            entry.stopped = false
+            entry.attempts = 0
+            changed = true
+          }
+        }
+      }
+    }
+    const plan = planCorpChannels({
+      holders, mapping: corp.mapping, entries, channels, minMembers: config.corpChannelMinMembers, exclude,
+      categoryName: (ticker) => renderCorpRoleName(config.corpCategoryName, ticker), limit: CORP_GROUPS_PER_RUN,
+    })
+    // a list that suddenly lacks many groups (or everything) is more likely a bad list / lost view than a clean-up by the owner
+    const live = Object.values(entries).filter((e) => !e.deleted).length
+    if (plan.deleted.length && (channels.length === 0 || (plan.deleted.length > 2 && plan.deleted.length * 5 > live))) {
+      const text = `⚠️ 军团分组：${live} 个分组里有 ${plan.deleted.length} 个在频道列表里找不到，像是列表不全或机器人看不到它们，没有标记为已删除：${list(plan.deleted)}`
+      this.logger.warn('%s', text)
+      stats.problems.push(text)
+      plan.deleted = []
+    }
+    // written off only when missing in two patrols in a row (the list shows only what the bot can see)
+    const missingNow = new Set(plan.deleted)
+    const writeOff = plan.deleted.filter((t) => entries[t].missing)
+    const firstMiss = plan.deleted.filter((t) => !entries[t].missing)
+    plan.deleted = writeOff
+    if (report) {
+      stats.corpGroups = plan.create.length
+      if (plan.create.length) stats.problems.push(`将建 ${plan.create.length} 个分组：${list(plan.create)}`)
+      if (plan.adopt.length) stats.problems.push(`同名分组已存在，将沿用，权限不会动：${list(plan.adopt.map((a) => a.ticker))}`)
+      if (writeOff.length) stats.problems.push(`分组已不在 KOOK（被删掉了？），sync 时会标记为已删除、不再重建：${list(writeOff)}`)
+      if (firstMiss.length) stats.problems.push(`分组在频道列表里找不到（第 1 次）：${list(firstMiss)}`)
+    } else {
+      for (const [ticker, entry] of Object.entries(entries)) {
+        if (!entry.deleted && !missingNow.has(ticker) && entry.missing) {
+          delete entry.missing
+          changed = true
+        }
+      }
+      for (const ticker of firstMiss) {
+        entries[ticker].missing = true
+        changed = true
+        this.logger.warn('军团分组 [%s]：分类 %s 在频道列表里找不到（第 1 次），下一轮还找不到就标记为已删除', ticker, entries[ticker].categoryId)
+        stats.problems.push(`军团分组 [${ticker}] 在频道列表里找不到（第 1 次），下一轮还找不到就标记为已删除、不再重建`)
+      }
+      for (const ticker of writeOff) {
+        entries[ticker].deleted = true
+        delete entries[ticker].missing
+        changed = true
+        this.logger.warn('军团分组 [%s]：分类 %s 连续两轮不在 KOOK，标记为已删除，不再重建', ticker, entries[ticker].categoryId)
+        stats.problems.push(`军团分组 [${ticker}] 已被删除，不再重建`)
+      }
+      for (const { ticker, categoryId } of plan.adopt) {
+        entries[ticker] = { categoryId, channelIds: {}, secured: [], createdAt: this.now(), done: true, adopted: true }
+        this.logger.info('军团分组 [%s]：沿用服务器里已有的同名分类 %s，权限没动', ticker, categoryId)
+        stats.problems.push(`军团分组 [${ticker}]：同名分组已存在，已沿用，权限没动（它现在是什么权限就是什么权限，请自己看一下）`)
+        changed = true
+      }
+      if (changed) await save()
+      let permFailed = false
+      let secured = 0
+      for (const ticker of plan.repair) {
+        if (this.stopped() || stats.aborted) break
+        const res = await this.fillCorpGroup(ticker, entries, corp.mapping[ticker], channels, stats, save)
+        permFailed ||= res.permFailed
+        secured += res.secured
+      }
+      // a new category is visible to everybody until its permissions are set: nothing new while one is not hidden yet
+      const unhidden = Object.entries(entries).filter(([, e]) => !e.deleted && !e.adopted && e.categoryId && !e.secured.includes(e.categoryId)).map(([t]) => t)
+      const queue = [...plan.create, ...plan.deferred]
+      const tried = new Set<string>()
+      let made = 0
+      if (!permFailed && !unhidden.length) {
+        for (const ticker of queue) {
+          if (made >= CORP_GROUPS_PER_RUN || this.stopped() || stats.aborted) break
+          tried.add(ticker)
+          const res = await this.fillCorpGroup(ticker, entries, corp.mapping[ticker], channels, stats, save)
+          if (res.made) made++
+          secured += res.secured
+          if (res.permFailed) {
+            permFailed = true
+            break
+          }
+        }
+      }
+      if (permFailed) {
+        this.board.raise('corp-channel-perm', '⚠️ 军团分组：机器人建频道或设权限被 KOOK 拒绝，已暂停新建分组；请给机器人的身份组开「频道管理」和「管理角色权限」，开好后发 kookaa.patrol')
+      } else if (secured > 0 && !unhidden.length) {
+        this.board.resolve('corp-channel-perm', '军团分组的建频道 / 设权限')
+      }
+      plan.deferred = queue.filter((t) => !tried.has(t) && !(t in entries))
+      if (plan.deferred.length && (permFailed || unhidden.length)) {
+        stats.problems.push(`还有 ${plan.deferred.length} 个军团分组没建：有分组的权限还没设好，先补好再建新的${unhidden.length ? `（${list(unhidden)}）` : ''}`)
+        plan.deferred = []
+      }
+    }
+    if (plan.deferred.length) stats.problems.push(`还有 ${plan.deferred.length} 个军团分组留到下一轮再建（每轮最多新建 ${CORP_GROUPS_PER_RUN} 个）：${list(plan.deferred)}`)
+    const empty: string[] = []
+    for (const ticker of plan.empty) if (await this.noteOnce('corp', `empty:${ticker}`, 7 * DAY)) empty.push(ticker)
+    if (empty.length) stats.problems.push(`这些军团现在没有成员，分组保留没动：${list(empty)}`)
+  }
+
+  /**
+   * Make (or finish) one group: the category, its permissions, then every template channel with its permissions.
+   * Every id is saved as soon as it exists, so a reload or a failure in the middle never leads to a second group;
+   * a later patrol only makes what is missing. The category is hidden before any channel is made in it.
+   * Before asking for a category a `pending` note is saved, and a channel is looked for by name in its category first,
+   * so an answer that got lost (timeout) does not lead to a duplicate or to a "same name, hands off" take-over.
+   * A round counts against the repair limit only when something was really sent to KOOK.
+   */
+  private async fillCorpGroup(ticker: string, entries: Record<string, CorpChannelEntry>, roleId: string, channels: KookChannel[], stats: ExecStats, save: () => Promise<void>): Promise<{ made: boolean; permFailed: boolean; secured: number }> {
+    const { config } = this
+    const { guildId } = config
+    const api = this.kookClient
+    const tag = `军团分组 [${ticker}]`
+    const res = { made: false, permFailed: false, secured: 0 }
+    let sent = false
+    /** One write to KOOK: tells whether anything was really sent, and whether KOOK said no. */
+    const write = async (action: string, target: string, label: string, fn: () => Promise<void>, perm = true) => {
+      let ran = false
+      let rejected = false
+      const ok = await this.attempt('corp', '军团分组', action, target, label, stats, async () => {
+        ran = true
+        try {
+          await this.channelCall(fn)
+        } catch (error) {
+          rejected = isExplicitRejection(error)
+          throw error
+        }
+      })
+      if (ran) sent = true
+      if (rejected && perm) res.permFailed = true // a refused category / permission call means the bot lacks a permission; a refused channel may be just that channel
+      return { ok, ran, rejected }
+    }
+    let entry = entries[ticker]
+    const repairing = !!entry
+    if (entry) {
+      if ((entry.attempts ?? 0) >= CORP_GROUP_REPAIRS) {
+        entry.stopped = true
+        await save()
+        const text = `⚠️ ${tag}：补了 ${CORP_GROUP_REPAIRS} 轮还没建全或没设好权限，已停止，不再尝试（没有删任何东西）；请手动检查，它可能对所有人可见。补好机器人的权限后发 kookaa.patrol 可重新补建`
+        this.logger.warn('%s', text)
+        stats.problems.push(text)
+        return res
+      }
+    } else {
+      // the 24 h pause after a refusal is shared by all groups: while it runs nothing is even written down
+      if (!this.failures.shouldTry('corp', 'category', 'perm', this.now())) return res
+      const name = renderCorpRoleName(config.corpCategoryName, ticker)
+      entries[ticker] = { categoryId: '', channelIds: {}, secured: [], createdAt: this.now(), done: false, roleId, pending: { name, at: this.now() } }
+      await save()
+      let made: { id: string } | null = null
+      const out = await write('category', 'perm', `新建分类「${name}」`, async () => {
+        made = await api.createChannel(guildId, name, { category: true })
+      })
+      if (!out.ok || !made) {
+        // refused / not sent: nothing exists. A lost answer (timeout, 5xx) keeps the note: the next patrol looks for the name.
+        if (!out.ran || out.rejected) {
+          delete entries[ticker]
+          await save()
+        }
+        return res
+      }
+      entry = entries[ticker]
+      delete entry.pending
+      entry.categoryId = (made as { id: string }).id
+      res.made = true
+      stats.corpGroups++
+      await save()
+      await this.store.audit('corp-channel', '', '', `新建军团分组「${name}」（${entry.categoryId}）`, 'bot')
+    }
+    const group = entry
+    group.roleId = roleId
+    const secure = async (channelId: string): Promise<boolean> => {
+      if (group.secured.includes(channelId)) return true
+      const botId = config.kookBotId.trim()
+      // the bot first (it must keep seeing what it made), then the corp, then everyone else is shut out
+      const out = await write('secure', 'perm', `设置${tag}的权限`, async () => {
+        await api.setChannelRole(channelId, { type: 'user_id', value: botId }, CHANNEL_VIEW, 0)
+        await api.setChannelRole(channelId, { type: 'role_id', value: roleId }, CHANNEL_VIEW, 0)
+        await api.setChannelRole(channelId, { type: 'role_id', value: '0' }, 0, CHANNEL_VIEW)
+      })
+      if (!out.ok) return false
+      // read back all three: @全体成员 cannot see, the corp role and the bot can
+      let confirmed = false
+      try {
+        const roles = await api.getChannelRoles(channelId)
+        const can = (v: { allow: number } | undefined) => !!v && Math.floor(v.allow / CHANNEL_VIEW) % 2 === 1
+        const everyone = roles.roles.find((r) => r.id === '0')
+        confirmed = !!everyone && Math.floor(everyone.deny / CHANNEL_VIEW) % 2 === 1
+          && can(roles.roles.find((r) => r.id === roleId)) && can(roles.users.find((u) => u.id === botId))
+      } catch (error) {
+        this.logger.warn('%s：读回频道 %s 的权限失败：%s', tag, channelId, errorText(error))
+      }
+      if (!confirmed) {
+        res.permFailed = true
+        const text = `⚠️ ${tag}：频道 ${channelId} 的权限没能确认（读回时 @全体成员 没有「不可查看」，或军团身份组 / 机器人没有「可查看」），它可能对所有人可见，请马上手动检查；没有删任何东西，下一轮会再试`
+        this.logger.warn('%s', text)
+        stats.problems.push(text)
+        return false
+      }
+      group.secured.push(channelId)
+      res.secured++
+      await save()
+      return true
+    }
+    // nothing is made inside a category that is not hidden yet
+    if (await secure(group.categoryId)) {
+      const seen = new Set<string>()
+      for (const item of normalizedCorpTemplate(config)) {
+        if (this.stopped() || stats.aborted) break
+        const key = `${item.type}:${item.name}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        let channelId = group.channelIds[key]
+        if (!channelId) {
+          const name = renderCorpRoleName(item.name, ticker)
+          const known = new Set(Object.values(group.channelIds))
+          const existing = channels.find((ch) => !ch.isCategory && ch.parentId === group.categoryId && ch.name === name && !known.has(ch.id))
+          if (existing) {
+            // made before but the answer was lost: use it, do not make a second one
+            channelId = group.channelIds[key] = existing.id
+            await save()
+          } else {
+            let made: { id: string } | null = null
+            const out = await write(`channel:${ticker}:${key}`, key, `新建频道「${name}」（${tag}）`, async () => {
+              made = await api.createChannel(guildId, name, { parentId: group.categoryId, voice: item.type === 'voice' })
+            }, false)
+            if (!out.ok || !made) {
+              if (res.permFailed) break
+              continue
+            }
+            channelId = group.channelIds[key] = (made as { id: string }).id
+            await save()
+          }
+        }
+        await secure(channelId)
+        if (res.permFailed) break
+      }
+      const ids = [...seen].map((key) => group.channelIds[key])
+      group.done = !res.permFailed && ids.every((id) => !!id && group.secured.includes(id)) && group.secured.includes(group.categoryId)
+    }
+    if (repairing && sent && !group.done) group.attempts = (group.attempts ?? 0) + 1
+    await save()
+    return res
   }
 
   // ---------------------------------------------------------------- patrol
@@ -1014,6 +1763,7 @@ export class Guard implements GuardControl {
       return text
     }
     if (this.stopped()) return '没有巡检：插件已暂停或重载'
+    this.checkWhitelistRoles(roles)
     this.learnMaster(list.members)
     const members = markAdmins(list.members, roles)
     const listing: Listing = { members: new Map(members.map((m) => [m.id, m])), complete: list.complete, error: list.error }
@@ -1049,6 +1799,13 @@ export class Guard implements GuardControl {
     return text
   }
 
+  /** A whitelist role that does not exist (typo, other server, deleted and recreated) protects nobody: say so. */
+  private checkWhitelistRoles(roles: KookRole[]) {
+    const missing = toPolicyConfig(this.config).whitelistRoles.filter((id) => !roles.some((r) => r.id === id))
+    if (missing.length) this.board.raise('whitelist-roles', `⚠️ 白名单身份组 ${missing.join('、')} 在服务器里不存在，这些身份组里的人不会免检，请改成正确的身份组 ID`)
+    else this.board.resolve('whitelist-roles', '白名单身份组')
+  }
+
   private patrolSummary(outcome: RunOutcome, size: number): string {
     const mode = this.config.mode
     if (!outcome.ran || !outcome.result) {
@@ -1058,7 +1815,10 @@ export class Guard implements GuardControl {
     const { counts } = outcome.result
     const would = mode === 'report'
     const s = outcome.stats
-    const head = `KOOK 巡检${would ? '（report 模式，下面是「将会」做的）' : ''}：服务器 ${size} 人｜已关联 ${counts.linked}｜合格 ${counts.qualified}｜给身份组 ${would ? counts.grants : s.grants}｜收身份组 ${would ? counts.revokes : s.revokes}｜改昵称 ${would ? counts.nicknames : s.nicknames}｜倒计时中 ${counts.counting}｜本轮踢出 ${s.kicks}`
+    const corp = this.config.corpRoles
+      ? `｜军团身份组：${would ? `将给 ${s.corpGrants} / 将收 ${s.corpRevokes} / 将建 ${s.corpCreates}` : `给 ${s.corpGrants} / 收 ${s.corpRevokes} / 新建 ${s.corpCreates}`}${corpChannelsOn(this.config) ? `｜军团分组：${would ? '将建' : '新建'} ${s.corpGroups}` : ''}`
+      : ''
+    const head = `KOOK 巡检${would ? '（report 模式，下面是「将会」做的）' : ''}：服务器 ${size} 人｜已关联 ${counts.linked}｜合格 ${counts.qualified}｜给身份组 ${would ? counts.grants : s.grants}｜收身份组 ${would ? counts.revokes : s.revokes}｜改昵称 ${would ? counts.nicknames : s.nicknames}｜倒计时中 ${counts.counting}｜本轮踢出 ${s.kicks}${corp}`
     const lines = [...s.problems, ...s.notes]
     if (lines.length === 0) return head
     const shown = lines.slice(0, REPORT_PROBLEM_LINES)
@@ -1276,6 +2036,7 @@ export class Guard implements GuardControl {
 
   async patrolNow(): Promise<string> {
     this.failures = new FailureLog() // an operator who runs a patrol has probably fixed a permission: try everything again
+    this.corpGroupReset = true // ... and half-made groups that were given up on are tried again
     await this.saveFailures()
     return this.requestPatrol()
   }
@@ -1311,6 +2072,28 @@ export class Guard implements GuardControl {
     return removed ? `已解除 ${await this.displayName(kookId)} 和 QQ ${maskQq(removed.qq)} 的关联，身份组按「失去关联」处理。` : '没有找到这个关联。'
   }
 
+  /** One line saying which whitelist the person is on (nothing when none). Roles come from a live lookup. */
+  private async whitelistLine(kookId: string, qq: string | null): Promise<string | null> {
+    const pc = toPolicyConfig(this.config)
+    if (pc.whitelist.includes(kookId)) return '白名单：KOOK ID'
+    let roles: string[] | null = null
+    let failed = false // only a failed lookup is worth a hint: null means the person is not in the server
+    if (pc.whitelistRoles.length) {
+      try {
+        roles = (await this.kookApi()?.getMember(this.config.guildId, kookId))?.roles ?? null
+      } catch {
+        failed = true
+      }
+    }
+    const hit = whitelistHit(pc, kookId, roles ?? [], qq)
+    if (hit?.kind === 'qq') return '白名单：QQ 白名单'
+    if (hit?.kind === 'role') {
+      const name = (await this.getRoles().catch(() => [] as KookRole[])).find((r) => r.id === hit.roleId)?.name
+      return `白名单：身份组「${name || hit.roleId}」`
+    }
+    return failed ? '白名单：读不到身份组，没法核对身份组白名单' : null
+  }
+
   async inspect(target: { kind: 'kook' | 'qq'; id: string }, options: { full?: boolean } = {}): Promise<string> {
     await this.ready
     const showQq = (qq: string) => (options.full ? qq : maskQq(qq)) // a group may read along: only a private chat gets the full number
@@ -1319,13 +2102,18 @@ export class Guard implements GuardControl {
     const record = await this.store.member(this.config.guildId, kookId)
     const lines = [`KOOK：${await this.displayName(kookId)}（${kookId}）`]
     lines.push(link ? `关联的 QQ：${showQq(link.qq)}（${formatBeijing(link.linkedAt)} 关联）` : '关联的 QQ：没有')
+    const whitelistLine = await this.whitelistLine(kookId, link?.qq ?? null)
+    if (whitelistLine) lines.push(whitelistLine)
+    let memberResult: GroupResult | undefined
     if (link && (await this.ensureGroups())) {
       const judgement = await this.judge([link.qq])
+      memberResult = judgement.member.get(link.qq)
       const show = (name: string, r: GroupResult | undefined) => `- ${name}：${r ? (r.decision === 'allow' ? '合格' : r.decision === 'deny' ? `不合格（${reasonShort(r.reason)}）` : `无法判断（${r.reason}）`) : '没有结果'}`
       lines.push('现在向 AA 问到的结果：')
       lines.push(show('成员', judgement.member.get(link.qq)))
       for (const [roleId, results] of judgement.roles) lines.push(show(this.roleName(roleId), results.get(link.qq)))
     }
+    if (this.config.corpRoles) lines.push(...(await this.corpInspectLines(kookId, memberResult)))
     if (record) {
       lines.push(record.deadline
         ? `倒计时：${formatBeijing(record.deadline)} 到期（${record.deadlineWhy}，${reasonShort(record.reason || 'NOT_LINKED')}）｜最后提醒：${record.finalRemindedAt ? formatBeijing(record.finalRemindedAt) : '还没发'}${record.releasedKick || record.releasedRevoke ? '｜已放行' : ''}`
@@ -1335,6 +2123,35 @@ export class Guard implements GuardControl {
       lines.push('数据库里还没有这个人的记录。')
     }
     return lines.join('\n')
+  }
+
+  /** Lines for kookaa.check: the corp ticker from the card, and the corp roles the person holds (live lookup). */
+  private async corpInspectLines(kookId: string, result: GroupResult | undefined): Promise<string[]> {
+    const ticker = result?.decision === 'allow' ? parseTicker(result.card) : null
+    const lines = [`军团简称：${ticker ?? (result?.decision === 'allow' ? '没解析到' : '没有（成员判定不是合格，或没有结果）')}`]
+    const mapping = await this.readCorpMap()
+    let held: string[]
+    try {
+      const member = await this.kookApi()?.getMember(this.config.guildId, kookId)
+      if (!member) return [...lines, '军团身份组：读不到这个人在服务器里的身份组']
+      held = member.roles
+    } catch {
+      return [...lines, '军团身份组：读不到这个人在服务器里的身份组']
+    }
+    const heldTickers = Object.entries(mapping).filter(([, id]) => held.includes(id)).map(([t]) => t)
+    const nameOf = (t: string) => renderCorpRoleName(this.config.corpRoleName, t)
+    if (corpChannelsOn(this.config) && ticker) {
+      const entry = (await this.readCorpChannels())[tickerKey(ticker)]
+      lines.push(`军团分组：${!entry ? '还没建' : entry.deleted ? '已被删除，不再重建' : entry.adopted ? '沿用了服务器里已有的同名分组' : entry.stopped ? '没建全，已停止补建' : entry.done ? '已建' : '没建全，下一轮继续补'}`)
+    }
+    if (ticker) {
+      lines.push(`军团身份组：${nameOf(ticker)}（${!mapping[ticker] ? '还没建' : held.includes(mapping[ticker]) ? '已持有' : '未持有'}）`)
+      const others = heldTickers.filter((t) => t !== ticker)
+      if (others.length) lines.push(`持有的其他军团身份组：${others.map(nameOf).join('、')}`)
+    } else {
+      lines.push(`军团身份组：${heldTickers.length ? `持有 ${heldTickers.map(nameOf).join('、')}` : '没有'}`)
+    }
+    return lines
   }
 
   configErrorsText(): string {
@@ -1364,6 +2181,17 @@ export class Guard implements GuardControl {
     const cursor = await store.getKv<number>(kvKeys.cursor(config.aaBaseUrl))
     lines.push(`事件游标：${cursor ?? '还没有'}`)
     lines.push(`本分钟 AA 调用：${this.aa.callsInWindow()} / ${config.aaPerMinute}`)
+    const wl = toPolicyConfig(config)
+    if (wl.whitelist.length || wl.whitelistRoles.length || wl.qqWhitelist.length) {
+      lines.push(`白名单：KOOK ID ${wl.whitelist.length} 个｜身份组 ${wl.whitelistRoles.length} 个｜QQ ${wl.qqWhitelist.length} 个`)
+      if (wl.whitelistRoles.length) {
+        const known = await this.getRoles().catch(() => null)
+        const names = wl.whitelistRoles.map((id) => (known ? known.find((r) => r.id === id)?.name ?? `${id}（不存在）` : id))
+        lines.push(`白名单身份组：${names.join('、')}`)
+      }
+    }
+    if (config.corpRoles) lines.push(`军团身份组：已映射 ${Object.keys(await this.readCorpMap()).length} 个`)
+    if (config.corpChannels) lines.push(corpChannelsOn(config) ? `军团分组：${this.corpGroupSummary(Object.values(await this.readCorpChannels()))}` : '军团分组：没有生效（要同时打开 corpRoles）')
     const counting = await store.countingMembers(guildId)
     lines.push(`倒计时中：${counting.length} 人｜服务器人数（上次完整巡检）：${(await store.getKv<number>(kvKeys.memberCount(guildId))) ?? '未知'}`)
     return lines.join('\n')

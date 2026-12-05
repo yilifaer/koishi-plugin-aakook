@@ -50,7 +50,7 @@ link.ts 不 import guard.ts / policy.ts。
 - `returnExtendedAt`：这次倒计时给「离开后又回来的人」的那一次顺延的时间（和 `extendedAt` 分开计，开始新倒计时时清空）；
 - 其余字段同规格 2.3。`finalRemindedAt` / `newRemindedAt` **只在提醒真的送达后**才由 guard 写入，policy 不写。
 
-kv 键名全部来自 `kvKeys`（带 `guildId` 的键换服务器后自然失效）：`cursor:<AA 网址>`、`paused:<guildId>`、`hold:<guildId>`（`HoldState`）、`activeSince:<guildId>`、`memberCount:<guildId>`、`lastPatrol:<guildId>`、`groups:<AA 网址>`、`failures:<guildId>`（`FailureLog.toJSON()`，每条带时间，24 小时过期）、`enforceSince:<guildId>`（切到 enforce 的时刻）、`resumedAt:<guildId>`（恢复的时刻）、`blockedAt:<guildId>`（配置错误 / 模式 off 期间留下，下一批变成 `resumedAt`）、`notes:<guildId>`（「人 + 原因」的提示去重，一天一次）。
+kv 键名全部来自 `kvKeys`（带 `guildId` 的键换服务器后自然失效）：`cursor:<AA 网址>`、`paused:<guildId>`、`hold:<guildId>`（`HoldState`）、`activeSince:<guildId>`、`memberCount:<guildId>`、`lastPatrol:<guildId>`、`groups:<AA 网址>`、`failures:<guildId>`（`FailureLog.toJSON()`，每条带时间，24 小时过期）、`enforceSince:<guildId>`（切到 enforce 的时刻）、`resumedAt:<guildId>`（恢复的时刻）、`blockedAt:<guildId>`（配置错误 / 模式 off 期间留下，下一批变成 `resumedAt`）、`notes:<guildId>`（「人 + 原因」的提示去重，一天一次）、`corpRoles:<guildId>`（军团简称 → KOOK 身份组 ID，插件新建或认领的军团身份组，见第 8 节）。
 
 审计动作名见 `types.ts` 的 `AuditAction`。**熔断只数两种审计**：`kick`（踢人）和 `revoke-member`（首次收回「成员」）；已放行的人记 `kick-released` / `revoke-member-released`，不进窗口（`kickPerHour` 数 `kick` + `kick-released`），窗口 = `breakerCooldownHours`，所有路径共用一个计数（用 `store.countAudit(['kick','revoke-member'], since)` 之类取得，分别数）。
 
@@ -111,9 +111,9 @@ export function breakerThreshold(memberCount: number | null, config: Pick<Policy
 ### 4.2 policy 的规则（对应规格 4.2、5、6，逐条要有单元测试）
 
 1. **模式**：`off` → 全部空动作；`report` → 同样算出动作，但全部放进 `withheld: ['mode']`、不开始倒计时、不写 `deadline`（只补 `firstSeenAt`，其他字段不变）；`sync` → 给 / 收 / 昵称 / 倒计时 / 提醒，**不踢**（`kick` 恒为 `false`，`withheld` 里记 `mode`）；`enforce` → 全部。
-2. **受保护的人**（机器人、服务器主、有管理员权限的身份组、白名单）：`outcome: 'protected'`；身份组照常按 AA 给 / 收（规格 2.2 `whitelist` 说明）；**永不踢、永不提醒**；是否开始倒计时：开始但永远不会踢也不会提醒是危险的，所以**不开始倒计时**。
+2. **受保护的人**（机器人、服务器主、有管理员权限的身份组、白名单：KOOK ID、白名单身份组 `whitelistRoles`、已关联 QQ 在 `qqWhitelist` 里，任一命中即可）：`outcome: 'protected'`；身份组照常按 AA 给 / 收（规格 2.2 `whitelist` 说明）；**永不踢、永不提醒**；是否开始倒计时：开始但永远不会踢也不会提醒是危险的，所以**不开始倒计时**。
 3. **成员群 `allow`**：没有「成员」就给；roleMap 逐项 `allow` 给、`deny` 收、`unknown` / 没答案不动；`nicknameSync` 开、`card` 非空、与当前昵称不同（`nickname === null` 当作不同）、长度在 2–64 个字符 → `nickname`；清除倒计时（`countdown: 'cleared'`，两个放行标记也清掉）。
-4. **成员群 `deny`（已关联）**：收回「成员」和 roleMap 全部身份组；没在倒计时 → 开始（`denied`，起点 = `now`，`deadline = now + graceMs`），发 `denied` 提醒；已在倒计时 → **保留原到期时间**，`deadlineWhy` 改成 `denied`，不重发提醒。
+4. **成员群 `deny`（已关联）**：收回「成员」和 roleMap 全部身份组；没在倒计时 → 开始（`denied`，起点 = `now`，`deadline = now + graceMs`），发 `denied` 提醒；已在倒计时 → 保留原到期时间（`graceHours` 调小时缩短，见第 8 条「调整」），`deadlineWhy` 改成 `denied`，不重发提醒。
 5. **没有关联**：`!record.everLinked` → `new`：`keepUnlinkedRoles` 开则不动身份组，关则全收；没在倒计时 → 开始，起点 = `max(firstSeenAt, activeSince)`，发 `new` 提醒。`record.everLinked`（解绑、被换绑、强制解绑）→ 马上收回全部身份组，倒计时：没有 → `denied` 起点 `now`；已经有 → **保留原到期时间**（规格 4.2 最后一行、测试 29c）。
 6. **`unknown`（成员群）**：这个人**什么都不动**，不开始、不清除倒计时；`outcome: 'unknown'`，`note` 写原因（给报告）。
 7. **起点**：`new` 的起点 = `max(firstSeenAt, activeSince)`；`guild.activeSince` 为 `null` 而模式是 `sync` / `enforce`（刚切换的第一批）时当作 `now`；`activeSince` 由 guard 在切换时写进 kv 再传进来，policy 只读不写。`denied` 的起点永远是 `now`。
@@ -121,9 +121,10 @@ export function breakerThreshold(memberCount: number | null, config: Pick<Policy
    - 每次倒计时只发一次 `last` 提醒：条件 `remainingMs ≤ remindBeforeMs` 且这次倒计时还没有送达过「算数的」最后提醒。算数 = `finalRemindedAt ≥ max(deadlineStart, enforceSince, resumedAt, 回来的人的「现在」)`（`enforceSince` / `resumedAt` 来自 `GuildContext`；`leftAt` 有值又出现在服务器里的人，回来这一轮的闸门是 `now`）。
    - 要发 `last` 时剩余时间不足 `remindBeforeMs`（含已经过期）→ 先把 `deadline` 顺延到 `now + remindBeforeMs`（`countdown: 'extended'`，写 `extendedAt`）；**`releasedKick` 的人不顺延**（只发提醒，不改 `deadline`）；同一个闸门下只顺延一次（`extendedAt ≥ max(deadlineStart, 闸门)` 就不再顺延）。**离开后回来的人**用单独的额度：这次倒计时还没给过回来顺延（`returnExtendedAt` 为空或早于 `deadlineStart`）且剩余不足 `remindBeforeMs` 时顺延到 `now + remindBeforeMs` 并写 `returnExtendedAt`，不占用 `extendedAt`（正常流程里最后提醒常因 10 分钟粒度已顺延过几分钟）；之后再离开再回来不再顺延，所以每次倒计时最多两次。`releasedKick` 的人照旧不顺延。最后提醒里显示的到期时间不早于现在。
    - 提醒是否送达由 guard 写 `finalRemindedAt`；没送达时下一次 10 分钟检查会再给出 `remind: 'last'`，但不再顺延，也因为没有最后提醒而不踢（`no-final-reminder`）；guard 在报告里说一次「X 的最后提醒发不出去」。
+   - **调整 `graceHours`**：已在倒计时的人，`deadline` 取 `min(原截止, deadlineStart + graceMs)`：调小时缩短，调大时保持原截止、不延长。已经因最后提醒顺延过的（`extendedAt` 或 `returnExtendedAt` ≥ `deadlineStart`）不缩短，因为顺延后的截止是和最后提醒绑在一起的。缩短后已经过期的人走原有的机制：没有算数的最后提醒 → 先发 `last` 并顺延到 `now + remindBeforeMs`（这是「最后提醒至少在踢人前 1 小时、且晚于 `enforceSince`」的保证，刚切 enforce 时同样适用）；最后提醒不足 1 小时前发的 → 这一轮不踢，满 1 小时再踢。缩短只在 policy 处理到这个人时发生（巡检；10 分钟检查只挑「快到期」的人）。
    - 同一人 10 分钟内重复进服，不重复发 `new` 提醒（`record.newRemindedAt` 在 10 分钟内 → `remind: null`）。
 9. **踢人**（规格 5.3，只在 `enforce`）：`kick: true` 当且仅当同时满足：`deadline` 已过；`finalRemindedAt > deadlineStart`、`finalRemindedAt ≥ 闸门`（同上）且 `now - finalRemindedAt ≥ 1 小时`；`input.fresh` 且成员群仍是 `deny` 或「没有关联」；不是受保护的人；`guild.memberCount !== null`；熔断放行（见下）；`kickPerHour` 还有名额（`guild.kicksLastHour` + 本批已选的 < `kickPerHour`，多的 `withheld: ['kick-per-hour']`）。
-   `kick: true` 之后 guard 还会用 `getMember` 做「踢前确认」（仍在服务器、不是服务器主、没有管理员权限的身份组、不在白名单）和实际调用；policy 不管这两步。
+   `kick: true` 之后 guard 还会用 `getMember` 做「踢前确认」（仍在服务器、不是服务器主、没有管理员权限的身份组、不在白名单）和实际调用。白名单在这里重新判一次：身份组取这次 `getMember` 的最新结果，QQ 重新读关联；读不到身份组就不踢。`whitelistRoles` 不允许含「成员」或 `roleMap` 的身份组（配置错误），否则插件自己发的身份组会让所有人免检；policy 不管这两步。
 10. **熔断**（规格 K5），`threshold = breakerThreshold(...)`：
     - 踢人：`windowKicks + 本批想踢的人数 > threshold` → 本批一个都不踢，`withheld: ['breaker-kick']`；
     - 首次收回「成员」（现在有「成员」、要收回）：`windowRevokes + 本批要收的人数 > threshold` → 本批一个都不收、**不开始倒计时、不发提醒**，`withheld: ['breaker-revoke']`；
@@ -193,3 +194,49 @@ await env.stop()
 6. **熔断数字来自审计表**，所以重载 / 重启后仍然有效；熔断状态（`HoldState`）来自 kv。
 7. **失败去重表（FailureLog）存 kv**，重载后不会对同一个目标重新试一次、再报告一次；记录 24 小时后过期，过期后试一次，再失败才再报告。
 8. `joined_at` 的单位以实测为准；代码按毫秒处理并做合理性检查（`sanitizeJoinedAt`），秒级数值会被丢弃、改用收到事件的时间。
+
+## 8. 军团身份组（0.3.0，`src/corp.ts` + guard.ts）
+
+**纯逻辑**在 `corp.ts`：`parseTicker(card)`（`/^\s*\[([^\[\]\r\n\t]{1,16})\]/`，取括号内并 trim，空则 null）、`tickerKey`（映射键，大写）、`renderCorpRoleName(模板, 简称)`、`planCorp(people, mapping)`。policy.ts 不知道军团身份组：它们不在 `grant` / `revoke` 里，也不算熔断的「首次收回成员」。
+
+**输入**只来自「成员」那次判定（`memberAaGroup` 的 verdict）：`allow` + 名片读得出简称 → 应有这个简称的身份组，并且没有映射里其他军团的身份组；`deny` → 收回映射里全部军团身份组；`unknown`（review、AA 失败、没有关联）和读不到简称 → 不动。映射（kv `corpRoles:<guildId>`，简称 → 身份组 ID）里的身份组是插件唯一会动的；不在映射里的身份组即使名字像军团也不碰。
+
+**guard 的执行**（`execute` 里，在人的循环之前 `prepareCorp`，循环里 `applyCorp`）：
+
+1. 读身份组列表（`getRoles`，巡检时是刚读的）。巡检时映射里不在列表里的身份组：先 `getRoles(true)` 再读一次确认；仍然找不到的才移除（日志一行），之后需要时重建。如果找不到的超过 2 个且超过映射的 20%，或列表里没有 `memberRoleId`，视为列表不全：不清理、这些简称本轮不用（`stats.corpSkip`）、报警。映射里 ID 属于 `otherManagedRoleIds()` 的、或身份组有管理类权限位（`CORP_MANAGE_BITS`）的，本轮不发不收（映射保留）并报警。没有关联、且主计划这一轮收回「成员」的人按 `deny` 处理。
+2. `planCorp` 算出每个人要给的简称和要收的身份组 ID。被踢的人、被熔断挡住「收成员」的人（`breaker-revoke`）不收军团身份组。
+3. 两道防呆，任一触发则本轮军团身份组整体不动（不建、不发、不收），用 `board.raise` 报警（恢复时发「已恢复」）：
+   - 名片格式：巡检里 `allow` 的成员 ≥ 10 且读不到简称的超过一半。事件、10 分钟检查这类小批次不做这个判断。
+   - 收回熔断：要收回军团身份组的人数 > `breakerThreshold`（服务器人数未知时用 `breakerCount`）。军团身份组的增删不计入踢人 / 收成员的熔断窗口，也不写 `revoke-member` 审计。
+4. `applyCorp`：先 `ensureCorpRole(简称)` 拿到身份组 ID，再收旧的、给新的，都走 `attempt`（失败记录、24 小时不重试、掉线中止这一轮，和普通身份组一样）。
+5. `ensureCorpRole`：进程内锁（`corpCreating`，同一简称同一时间只有一个在建）加串行队列（`corpMakeChain`，一次只建 / 认领一个）；映射里有就用；否则**强制重读**身份组列表（`getRoles(true)`），有名字恰好等于 `corpRoleName` 渲染结果、且不是「成员」/ roleMap / 白名单身份组 / 已映射的身份组 → 认领，但只认领权限恰好为 0 的（有任何权限的不认领、不新建、报警）；没有就新建。新建前：非巡检路径 24 小时内已建 10 个（`corpEventCreates`，只在进程内记）则留给巡检；本轮已建 10 个则推迟到下一轮（`stats.corpDeferred`，报告里说）；列表已有 ≥ 95 个则不建并报警。新建走 `KookClient.createRole` + `resetRole`（`KookRunner` 写限速和 429 重试；`resetRole` 把 permissions / hoist / mentionable 设成 0），再读一次列表确认新身份组权限为 0，才写映射（映射的读改写串行，`updateCorpMap`）、写 `corp-create` 审计；确认不了就不发放、报警。`applyCorp` 里要给的新身份组拿不到时，这个人的旧军团身份组也先不收。被拒 / 推迟 / 被挡的简称记进 `stats.corpSkip`，本轮不再重复读列表。
+6. `report` 模式（`reportCorp`）：什么都不建不发；`stats.corpGrants` / `corpRevokes` 数「将给 / 将收」，`corpCreates` 数「将建」（算上 95 上限），并在 `problems` 里写「将建身份组 [X]、[Y]」「将沿用身份组 [X]（现有 N 人持有，其中 M 人…）」「同名身份组有权限，不会沿用也不会新建」「另有 N 个因接近上限不会新建」。
+
+**接口**：`KookApi.createRole(guildId, name)` → `KookInternal.createGuildRole({ guild_id, name })`（`POST guild-role/create`，返回含 `role_id`；文档示例里 `data` 是数组，对象和数组都读）和 `KookApi.resetRole` → `internal.updateGuildRole`（`POST guild-role/update`）。KOOK 新建身份组的默认权限不是 0（文档示例 147643914），所以建完必须改成 0。`listRoles` 缺 `meta.page_total` 时：本页条数小于页大小按只有一页处理，满页则报格式错误（不默认一页）；`listChannels` 同一条规则。适配器里没有这个方法时抛普通 Error，按「KOOK 明确拒绝」记一次、报告里说。FakeKook 的 `createGuildRole` 按真实返回结构给出 `role_id`（数字）和非 0 的默认权限，并加进身份组列表；`updateGuildRole` 改权限；`rolesAsArray` 让两者返回数组。
+
+**显示**：巡检汇总多「军团身份组：给 N / 收 N / 新建 N」（report 模式是「将给 / 将收 / 将建」）；`statusReport` 多「军团身份组：已映射 N 个」；`inspect` 多「军团简称」「军团身份组」两行（实时读这个人的身份组）。`corpRoles` 关闭时以上都不出现，也不读身份组、不动映射。
+
+**熔断上限**：`breakerCount`、`kickPerHour` 的配置上限是 1000（`breakerPercent` 仍是 100）。
+
+**没有关联、关联过、已没有「成员」的人**：`prepareCorp` 把这样的人（非受保护）当作 `deny`，收回映射里的军团身份组，和其他收回一起受「收回熔断」约束；从没关联过的人仍然不动。
+
+**防呆（配置）**：`corpRoles` 打开时 `corpRoleName` 不含 `{ticker}` 是致命配置错误。名字渲染后能不能和 `memberRoleId` / `roleMap` / `whitelistRoles` 撞，没法在启动时比（只有 ID，没有名字），所以在认领时才排除这些身份组。
+
+### 军团分组（`corpChannels`，纯逻辑在 `corp.ts` 的 `planCorpChannels`，执行在 guard.ts 的 `prepareCorpChannels` / `fillCorpGroup`）
+
+- **条件**：`corpChannels` 且 `corpRoles` 都开才生效（只开前者：配置给非致命提示，`kookaa.status` 说「没有生效」，不读频道列表）。只在巡检路径（`source === 'patrol'`）、`prepareCorp` 成功之后运行；`corpRoles` 的熔断（名片格式 / 收回熔断）触发时 actions 为空且 `held` 为真，本轮不新建也不补建分组（身份组还没收回，分组会让不该看的人看到）。
+- **谁建**：映射里有（且没被 `corpSkip` 挡）的简称，不在 `corpChannelExclude`，kv 里没有记录，持有（或本轮 `CorpAction` 要给 / 不收）该军团身份组的**已关联**成员数 ≥ `corpChannelMinMembers`；按人数从多到少、同数按简称排序，每轮最多 `CORP_GROUPS_PER_RUN = 3` 个，多的进 `deferred`。
+- **状态**：kv `corpChannels:<guildId>`，简称 → `CorpChannelEntry`：`categoryId`、`channelIds`（`type:name` → 频道 ID）、`secured`（权限已设好并读回确认的 ID）、`createdAt`、`done`，以及 `attempts` / `adopted` / `deleted` / `stopped`，以及 `roleId`（设权限用的军团身份组 ID）、`missing`（上一轮分类不在列表里）、`pending`（建分类前写的记录，`categoryId` 为空）。每个 ID 一建出来就写 kv，建一半失败或重载后只补缺的。
+- **一个分组的流程**（`fillCorpGroup`）：建分类（`is_category=1`）→ 写记录 → 设分类权限并读回 → 逐个建模板频道（`parent_id` = 分类）→ 每个频道设权限并读回 → 都齐了才 `done`。分类没确认隐藏前不在里面建频道。权限三条（顺序：机器人、军团身份组、@全体成员）：机器人 `user_id` allow 2048；军团身份组 allow 2048；`role_id 0` deny 2048。读回用 `getChannelRoleIndex` 确认三条：`role_id 0` 的 deny 有 2048 位，军团身份组的 allow 有 2048 位，机器人（`permission_users`）的 allow 有 2048 位；缺任何一条就报警、不记入 `secured`、不删东西。`KookClient.setChannelRole` 先 `updateChannelRole`，KOOK 明确拒绝（还没有这个覆盖）时再 `createChannelRole` 后重试 update。
+- **补建**：`done` 为假且没 `stopped` 的记录每轮补一次；只有这一轮真的发出过写请求（`fillCorpGroup` 里的 `sent`，冷却和掉线中止不算）才 `attempts` +1；`attempts` ≥ `CORP_GROUP_REPAIRS = 3` 时下一轮 `stopped` 并报警。`patrolNow` 设 `corpGroupReset`，下一次巡检把 `stopped` / `attempts` 清零。**权限没设好不建新的**：分类 / 权限被 KOOK 拒绝或读回确认不了（`permFailed`）时本轮立刻停止新建；只要有没隐藏好的非沿用分组（`secured` 不含 `categoryId`）也不建新的；用 `AlertBoard` 的 `corp-channel-perm` 报一次，恢复后报恢复。建分类和设权限的冷却用共享的 target（`category|perm`、`secure|perm`），所有军团一起停 24 小时。新建名额只算真建成的，没建成的军团不占名额。`CorpRun.held`（名片格式 / 收回熔断）为真时不新建也不补建。
+- **答复丢了**：建分类前先写 `pending` 记录；发出了请求但没有明确被拒（超时、5xx）就保留，下一轮在频道列表里按名字找回，当作自己建的（`done = false`）补权限；找不到就删掉记录。子频道建前先在分类下按名字找，找到就沿用。身份组换了新 ID（`roleId` 与映射不同，且不是沿用的）→ `done = false`、`secured` 清空，按新身份组重设。写失败走 `attempt()`：KOOK 明确拒绝记一次、24 小时内不重试（消息里提示开「频道管理」「管理角色权限」），`kookaa.patrol` 清掉这个记录。
+- **删除**：插件不删任何东西。记录的 `categoryId` 在（成功读到的）频道列表里**连续两轮**找不到 → `deleted: true`（墓碑），以后不建；第一轮只记 `missing: true` 并提醒，之后在列表里又出现就清掉。（`/channel/list` 的 `type` 参数文档写默认 1 文字，是否返回分类没有明说，要在测试服务器实测；两轮规则是对这类「看不到」的缓冲。）读列表失败 / 格式不对 → 整轮不做分组写入；列表为空，或一次找不到的分类超过 2 个且超过记录的 20% → 当作列表不对，不标墓碑。持有人数为 0 的已建分组只在汇总里提一句（`noteOnce`，一周一次）。
+- **同名分类**：频道列表里有名字等于渲染后 `corpCategoryName` 的分类、且没被别的记录占用 → 记录为 `adopted`（`done`），不改权限，报告里说。已有 `pending` 记录的分类不走这条（按自己建的补权限）。剩下的缺口：`pending` 写进 kv 之前进程被杀，不可能有已建的分类，不受影响；pending 之后、答复丢了又恰好被别人建了同名分类，会被当成自己的。
+- **report**：只读频道列表，汇总说「将建 N 个分组」「将沿用」「将标记已删除」，不写 kv、不写 KOOK。
+- **显示**：巡检汇总「军团分组：新建 N」（report 是「将建 N」）；`statusReport` 一行（已建 / 没建全 / 已停止 / 已被删除）；`inspect` 一行（这个人所在军团的分组状态）。`corpChannels` 关着时都不出现、不读频道列表。
+- **接口**：`KookApi.listChannels` / `createChannel` / `setChannelRole` / `getChannelRoles` → `internal.getChannelList` / `createChannel` / `updateChannelRole`（+ `createChannelRole`）/ `getChannelRoleIndex`。KOOK 权限位「查看文字、语音频道」= 2048（第 11 位，对照官方权限文档）；@全体成员 的 role_id 按 0（文档没写，要实测）。FakeKook 有 `channels`、`addChannel`、`omitPageTotal`、`ignoreChannelRoleUpdates`。
+
+## 9. QQ 确认消息补发（0.3.0，link.ts）
+
+Koishi 的 `session.send` 吞掉发送错误并返回 `[]`。`qqReply` 因此看返回值：`!ids?.length` 即失败，记一行 warn（群号、QQ 只写后 3 位，不写验证码）。只有 `linked`、`transferred` 两个分支传 `fallback = true`：首次发送开始后 5 秒内就失败的，补发一次固定短句（群里 `h.at` 对方，私聊不 @），补发再失败只记日志，不再重试；超过 5 秒才失败的不补发（可能是超时，消息其实已发出）。`invalid` / `need-confirm` / `same` 失败只记日志。`session.send` 直接抛异常时（`trySend` 里 try/catch）同样算失败：不让它中断 `handleCode` 后面的 KOOK 通知和变更通知。
+

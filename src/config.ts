@@ -14,6 +14,11 @@ export interface RoleMapEntry {
   note: string
 }
 
+export interface CorpChannelItem {
+  type: 'text' | 'voice'
+  name: string
+}
+
 export interface Config {
   // AA
   aaBaseUrl: string
@@ -30,8 +35,17 @@ export interface Config {
   roleMap: RoleMapEntry[]
   verifyChannelId: string
   whitelist: string[]
+  whitelistRoles: string[]
+  qqWhitelist: string[]
   nicknameSync: boolean
   keepUnlinkedRoles: boolean
+  corpRoles: boolean
+  corpRoleName: string
+  corpChannels: boolean
+  corpCategoryName: string
+  corpChannelTemplate: CorpChannelItem[]
+  corpChannelMinMembers: number
+  corpChannelExclude: string[]
   // QQ (only receives verification codes)
   qqBotId: string
   qqAcceptGroups: string[]
@@ -114,10 +128,37 @@ export const Config: Schema<Config> = Schema.intersect([
       .description('「验证」频道的 ID：私聊不通的人会在这里被 @ 提醒。'),
     whitelist: Schema.array(Schema.string()).role('table').default([])
       .description('白名单（KOOK 用户 ID）：永远不会被移出、不会被提醒；身份组照常按 AA 的判定发放。'),
+    whitelistRoles: Schema.array(Schema.string()).role('table').default([])
+      .description('白名单身份组（KOOK 身份组 ID）：有其中任何一个身份组的人按白名单处理。谁能给这些身份组，谁就能让人免检，只放手动管理的身份组；不要放「成员」或 roleMap 里由插件管理的身份组。'),
+    qqWhitelist: Schema.array(Schema.string()).role('table').default([])
+      .description('白名单 QQ 号：已关联的 QQ 在名单里的人按白名单处理，可以照抄 aaqqbot 的白名单。对方需要先完成一次绑定；换绑到名单外的 QQ 就不再免检。'),
     nicknameSync: Schema.boolean().default(true)
       .description('打开后，合格的人的服务器昵称会被改成 AA 给的名片。'),
     keepUnlinkedRoles: Schema.boolean().default(true)
       .description('打开后，从没关联过的人在倒计时期间保留现有身份组（插件第一次上线时用，否则全服会立刻看不到频道）。'),
+    corpRoles: Schema.boolean().default(false)
+      .description('按 AA 名片里的军团简称自动建身份组并发放：名片 `[KR.S] 名字` 的合格成员得到 `[KR.S]` 身份组；换军团自动摘旧挂新，不合格时收回。只动插件自己建的（或认领的同名）身份组。依赖名片以 `[简称]` 开头；KOOK 身份组上限 100 个。'),
+    corpRoleName: Schema.string().default('[{ticker}]')
+      .description('自动建军团身份组时的名字，`{ticker}` 换成军团简称。只影响新建的身份组；服务器里已有名字恰好相同的身份组会被直接沿用。'),
+    corpChannels: Schema.boolean().default(false)
+      .description('给每个军团建一个只有本军团看得见的频道分组（分类 + 文字 / 语音频道）。只在 `corpRoles` 打开时生效；只在巡检里新建，每轮最多 3 个；不会删除任何分组或频道，被所有者删掉的分组不再重建。机器人需要「频道管理」和「管理角色权限」。'),
+    corpCategoryName: Schema.string().default('{ticker} 内部')
+      .description('分组（分类）的名字，`{ticker}` 换成军团简称。服务器里已有同名分类会被沿用，权限不动。'),
+    corpChannelTemplate: Schema.array(Schema.object({
+      type: Schema.union([
+        Schema.const('text' as const).description('文字'),
+        Schema.const('voice' as const).description('语音'),
+      ]).default('text').description('频道类型'),
+      name: Schema.string().required().description('频道名字，可用 `{ticker}`'),
+    })).role('table').max(10).default([
+      { type: 'text', name: '文字' },
+      { type: 'voice', name: '语音 1' },
+      { type: 'voice', name: '语音 2' },
+    ]).description('每个分组里建哪些频道，1 到 10 项。'),
+    corpChannelMinMembers: Schema.natural().min(1).default(1)
+      .description('军团里至少有这么多已关联的成员持有（或本轮应持有）军团身份组，才建分组。'),
+    corpChannelExclude: Schema.array(Schema.string()).role('table').default([])
+      .description('不建分组的军团简称（不分大小写）。'),
   }).description('KOOK 服务器'),
 
   Schema.object({
@@ -145,13 +186,13 @@ export const Config: Schema<Config> = Schema.intersect([
   }).description('模式与时间'),
 
   Schema.object({
-    breakerCount: Schema.natural().min(1).max(100).default(5)
+    breakerCount: Schema.natural().min(1).max(1000).default(5)
       .description('熔断阈值人数：冷静期时间窗口内要移出（或首次收回「成员」）的人数超过它，或超过下面的比例（取较小者，至少为 1），这一次一个都不做，只报警。'),
     breakerPercent: Schema.natural().min(1).max(100).default(10)
       .description('熔断阈值比例（占服务器人数的百分比）。'),
     breakerCooldownHours: Schema.natural().min(1).max(72).default(6)
       .description('冷静期（小时），也是统计人数的时间窗口。冷静期满后如果还是那批人，自动放行。'),
-    kickPerHour: Schema.natural().min(1).max(100).default(10)
+    kickPerHour: Schema.natural().min(1).max(1000).default(10)
       .description('每小时最多移出几个人，多的留到下一小时。'),
   }).description('熔断'),
 
@@ -285,6 +326,31 @@ export function validateConfig(config: Config): ConfigProblem[] {
   ;(config.whitelist ?? []).forEach((value, index) => {
     if (!normalizeKookId(value)) warn(`whitelist[${index}]`, `白名单第 ${index + 1} 项不是纯数字的 KOOK 用户 ID，已忽略`)
   })
+  ;(config.whitelistRoles ?? []).forEach((value, index) => {
+    const roleId = normalizeKookId(value)
+    if (!roleId) return warn(`whitelistRoles[${index}]`, `白名单身份组第 ${index + 1} 项不是纯数字的 KOOK 身份组 ID，已忽略`)
+    if (roleId === '0') return fatal(`whitelistRoles[${index}]`, `白名单身份组第 ${index + 1} 项是 0（全体成员），放进来会让人人免检。请改成手动管理的身份组`)
+    const managed = roleId === memberRole || (config.roleMap ?? []).some((e) => normalizeKookId(e?.roleId) === roleId)
+    if (managed) fatal(`whitelistRoles[${index}]`, `白名单身份组第 ${index + 1} 项是「成员」或 roleMap 里的身份组，它们由插件发放，放进来会让人人免检。请改成手动管理的身份组`)
+  })
+  if (config.corpRoles && !String(config.corpRoleName ?? '').includes('{ticker}')) {
+    fatal('corpRoleName', 'corpRoleName 里要有 {ticker}，否则所有军团会共用同一个身份组')
+  }
+  if (config.corpChannels) {
+    if (!config.corpRoles) warn('corpChannels', 'corpChannels 只在 corpRoles 打开时生效，现在按关闭处理；请同时打开 corpRoles')
+    if (!String(config.corpCategoryName ?? '').includes('{ticker}')) {
+      fatal('corpCategoryName', 'corpCategoryName 里要有 {ticker}，否则所有军团会撞同一个分组')
+    }
+    const template = config.corpChannelTemplate ?? []
+    if (!template.length) fatal('corpChannelTemplate', 'corpChannelTemplate 至少要有 1 个频道')
+    if (template.length > 10) fatal('corpChannelTemplate', 'corpChannelTemplate 最多 10 个频道（一轮会建好几个分组，太多会撞 KOOK 的频道数上限）')
+    template.forEach((item, index) => {
+      if (!String(item?.name ?? '').trim()) fatal(`corpChannelTemplate[${index}].name`, `corpChannelTemplate 第 ${index + 1} 项没有名字`)
+    })
+  }
+  ;(config.qqWhitelist ?? []).forEach((value, index) => {
+    if (!normalizeId(value)) warn(`qqWhitelist[${index}]`, `白名单 QQ 号第 ${index + 1} 项不是合法的 QQ 号，已忽略`)
+  })
   ;(config.qqAcceptGroups ?? []).forEach((value, index) => {
     if (!normalizeId(value)) warn(`qqAcceptGroups[${index}]`, `QQ 群列表第 ${index + 1} 项不是合法的群号，已忽略`)
   })
@@ -339,6 +405,16 @@ export function checkAaGroups(config: Config, groups: ManagedGroup[]): GroupChec
   return result
 }
 
+/** Corp channel groups only work together with corp roles (a group needs the corp role to hide it from everyone else). */
+export const corpChannelsOn = (config: Pick<Config, 'corpRoles' | 'corpChannels'>): boolean => !!config.corpRoles && !!config.corpChannels
+
+/** The channels to make in every group; items without a name are dropped (validateConfig reports them). */
+export function normalizedCorpTemplate(config: Pick<Config, 'corpChannelTemplate'>): CorpChannelItem[] {
+  return (config.corpChannelTemplate ?? [])
+    .filter((item) => String(item?.name ?? '').trim())
+    .map((item) => ({ type: item.type === 'voice' ? 'voice' as const : 'text' as const, name: item.name.trim() }))
+}
+
 /** The numbers and ids policy.ts needs, normalised (bad entries dropped; validateConfig reports them). */
 export function toPolicyConfig(config: Config): PolicyConfig {
   return {
@@ -348,6 +424,8 @@ export function toPolicyConfig(config: Config): PolicyConfig {
     memberRoleId: normalizeKookId(config.memberRoleId) ?? '',
     roleMap: normalizedRoleMap(config),
     whitelist: (config.whitelist ?? []).map((v) => normalizeKookId(v)).filter((v): v is string => !!v),
+    whitelistRoles: (config.whitelistRoles ?? []).map((v) => normalizeKookId(v)).filter((v): v is string => !!v),
+    qqWhitelist: (config.qqWhitelist ?? []).map((v) => normalizeId(v)).filter((v): v is string => !!v),
     nicknameSync: config.nicknameSync,
     keepUnlinkedRoles: config.keepUnlinkedRoles,
     breakerCount: config.breakerCount,

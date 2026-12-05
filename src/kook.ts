@@ -6,7 +6,7 @@
 //   - ids in KOOK payloads are strings, but `roles` / `role_id` are numbers.
 // So: never match error text; a failed write is recorded once per (person, action, target) and not retried.
 
-import type { KookApi, KookMember, KookRole, MemberListResult } from './types'
+import type { ChannelRoles, KookApi, KookChannel, KookMember, KookRole, MemberListResult } from './types'
 import { errorText, normalizeKookId, sleep } from './util'
 
 // ---------------------------------------------------------------- what we use of bot.internal
@@ -23,6 +23,28 @@ export interface KookUser {
   nickname?: string
 }
 
+/** A role as KOOK returns it (the docs show `data` as an array for create / update, so both shapes are read). */
+export interface KookRoleObject {
+  role_id: number
+  name?: string
+  permissions?: number
+}
+
+/** A channel as KOOK returns it (`is_category` may come as a boolean or 0 / 1). */
+export interface KookChannelObject {
+  id: string
+  name?: string
+  is_category?: boolean | number
+  parent_id?: string
+  type?: number
+}
+
+export interface KookChannelRoleIndex {
+  permission_overwrites?: Array<{ role_id: number | string; allow?: number; deny?: number }>
+  permission_users?: Array<{ user?: { id?: string }; allow?: number; deny?: number }>
+  permission_sync?: number
+}
+
 export interface KookList<T> {
   items: T[]
   meta?: { page?: number; page_total?: number; page_size?: number; total?: number }
@@ -35,7 +57,18 @@ export interface KookInternal {
   setGuildUserNickname(param: { guild_id: string; user_id: string; nickname: string }): Promise<unknown>
   kickoutGuildUser(param: { guild_id: string; target_id: string }): Promise<unknown>
   getGuildUserList(param: { guild_id: string; page?: number; page_size?: number }): Promise<KookList<KookUser>>
+  /** KOOK `POST /guild-role/create`: answers with the new role (`role_id` is a number). */
+  createGuildRole(param: { guild_id: string; name: string }): Promise<KookRoleObject | KookRoleObject[]>
+  /** KOOK `POST /guild-role/update`. */
+  updateGuildRole(param: { guild_id: string; role_id: number; name?: string; permissions?: number; hoist?: number; mentionable?: number }): Promise<KookRoleObject | KookRoleObject[]>
   getGuildRoleList(param: { guild_id: string; page?: number; page_size?: number }): Promise<KookList<{ role_id: number; name: string; permissions: number }>>
+  /** KOOK `GET /channel/list` (needs `internal.getChannelList`; not in older adapters). */
+  getChannelList(param: { guild_id: string; page?: number; page_size?: number }): Promise<KookList<KookChannelObject>>
+  /** KOOK `POST /channel/create`: `type` 1 = text, 2 = voice; `is_category` 1 = category. */
+  createChannel(param: { guild_id: string; parent_id?: string; name: string; type?: number; is_category?: number }): Promise<KookChannelObject>
+  getChannelRoleIndex(param: { channel_id: string }): Promise<KookChannelRoleIndex>
+  createChannelRole(param: { channel_id: string; type: 'role_id' | 'user_id'; value: string }): Promise<unknown>
+  updateChannelRole(param: { channel_id: string; type: 'role_id' | 'user_id'; value: string; allow?: number; deny?: number }): Promise<unknown>
   getUserView(param: { user_id: string; guild_id?: string }): Promise<KookUser>
   createDirectMessage(param: { target_id?: string; type?: number; content: string }): Promise<unknown>
   createMessage(param: { type?: number; target_id: string; content: string; temp_target_id?: string }): Promise<unknown>
@@ -235,6 +268,18 @@ export function markAdmins(members: KookMember[], roles: KookRole[]): KookMember
   return members.map((m) => ({ ...m, isAdmin: m.roles.some((r) => adminRoles.has(r)) }))
 }
 
+/**
+ * Page count of a KOOK list; null = not a list we can trust. A missing `page_total` is only believed when the page
+ * is not full (then it is the one and only page): reading page 1 of several would make later items look missing.
+ */
+function pageTotalOf(list: KookList<unknown> | undefined): number | null {
+  if (!Array.isArray(list?.items)) return null
+  const total = list.meta?.page_total
+  if (typeof total === 'number') return Math.max(1, total)
+  const size = typeof list.meta?.page_size === 'number' && list.meta.page_size > 0 ? Math.min(PAGE_SIZE, list.meta.page_size) : PAGE_SIZE
+  return list.items.length < size ? 1 : null
+}
+
 function toMember(user: KookUser): KookMember | null {
   const id = normalizeKookId(user?.id)
   if (!id) return null
@@ -351,13 +396,92 @@ export class KookClient implements KookApi {
     let pageTotal = 1
     for (let page = 1; page <= pageTotal && page <= MAX_PAGES; page++) {
       const list = await this.runner.call(() => this.internal().getGuildRoleList({ guild_id: guildId, page, page_size: PAGE_SIZE }))
-      if (!Array.isArray(list?.items)) throw new Error('身份组列表格式不对')
-      pageTotal = Math.max(1, list.meta?.page_total ?? 1)
+      // no page count on a full page = not a list we can trust (reading page 1 only would make roles on later pages look deleted)
+      const total = pageTotalOf(list)
+      if (total === null) throw new Error('身份组列表格式不对')
+      pageTotal = total
       for (const item of list.items) {
         roles.push({ id: String(item.role_id), name: String(item.name ?? ''), permissions: Number(item.permissions) || 0, isAdmin: hasAdminPermission(Number(item.permissions) || 0) })
       }
     }
     return roles
+  }
+
+  async createRole(guildId: string, name: string): Promise<KookRole> {
+    const internal = this.internal()
+    // not tested against the real adapter (it is not installed in this repo): a missing method is a plain Error, so it is reported once
+    if (typeof internal.createGuildRole !== 'function') throw new Error('KOOK 适配器没有 createGuildRole 方法')
+    const answer = await this.runner.call(() => internal.createGuildRole({ guild_id: guildId, name }), { write: true })
+    // KOOK's docs show `data` as an array for create / update, the adapter may hand back the object: read both
+    const role = Array.isArray(answer) ? answer[0] : answer
+    const id = normalizeKookId(role?.role_id)
+    if (!id) throw new Error('KOOK 没有返回新身份组的 ID')
+    const permissions = Number(role.permissions) || 0
+    return { id, name: String(role.name ?? name), permissions, isAdmin: hasAdminPermission(permissions) }
+  }
+
+  async resetRole(guildId: string, roleId: string) {
+    const internal = this.internal()
+    if (typeof internal.updateGuildRole !== 'function') throw new Error('KOOK 适配器没有 updateGuildRole 方法')
+    await this.runner.call(() => internal.updateGuildRole({ guild_id: guildId, role_id: Number(roleId), permissions: 0, hoist: 0, mentionable: 0 }), { write: true })
+  }
+
+  private channelOf(item: KookChannelObject): KookChannel | null {
+    const id = normalizeKookId(item?.id)
+    if (!id) return null
+    return { id, name: String(item.name ?? ''), isCategory: item.is_category === true || item.is_category === 1, parentId: normalizeKookId(item.parent_id) ?? '' }
+  }
+
+  async listChannels(guildId: string): Promise<KookChannel[]> {
+    const internal = this.internal()
+    if (typeof internal.getChannelList !== 'function') throw new Error('KOOK 适配器没有 getChannelList 方法')
+    const channels = new Map<string, KookChannel>()
+    let pageTotal = 1
+    for (let page = 1; page <= pageTotal && page <= MAX_PAGES; page++) {
+      const list = await this.runner.call(() => internal.getChannelList({ guild_id: guildId, page, page_size: PAGE_SIZE }))
+      const total = pageTotalOf(list)
+      if (total === null) throw new Error('频道列表格式不对')
+      pageTotal = total
+      for (const item of list.items) {
+        const channel = this.channelOf(item)
+        if (channel) channels.set(channel.id, channel)
+      }
+    }
+    return [...channels.values()]
+  }
+
+  async createChannel(guildId: string, name: string, options: { parentId?: string; voice?: boolean; category?: boolean } = {}): Promise<KookChannel> {
+    const internal = this.internal()
+    if (typeof internal.createChannel !== 'function') throw new Error('KOOK 适配器没有 createChannel 方法')
+    const param = options.category
+      ? { guild_id: guildId, name, is_category: 1 }
+      : { guild_id: guildId, name, type: options.voice ? 2 : 1, ...(options.parentId ? { parent_id: options.parentId } : {}) }
+    const channel = this.channelOf(await this.runner.call(() => internal.createChannel(param), { write: true }))
+    if (!channel) throw new Error('KOOK 没有返回新频道的 ID')
+    return { ...channel, name: channel.name || name, isCategory: !!options.category }
+  }
+
+  async setChannelRole(channelId: string, target: { type: 'role_id' | 'user_id'; value: string }, allow: number, deny: number) {
+    const internal = this.internal()
+    if (typeof internal.updateChannelRole !== 'function' || typeof internal.createChannelRole !== 'function') throw new Error('KOOK 适配器没有频道权限方法')
+    const update = () => this.runner.call(() => internal.updateChannelRole({ channel_id: channelId, ...target, allow, deny }), { write: true })
+    try {
+      await update()
+    } catch (error) {
+      // no overwrite for this role / user yet (KOOK says no): make it, then set it. Other errors (offline, 429, network) go up as they are
+      if (!isExplicitRejection(error)) throw error
+      await this.runner.call(() => internal.createChannelRole({ channel_id: channelId, ...target }), { write: true })
+      await update()
+    }
+  }
+
+  async getChannelRoles(channelId: string): Promise<ChannelRoles> {
+    const index = await this.runner.call(() => this.internal().getChannelRoleIndex({ channel_id: channelId }))
+    if (!Array.isArray(index?.permission_overwrites)) throw new Error('频道权限格式不对')
+    return {
+      roles: index.permission_overwrites.map((r) => ({ id: String(r.role_id), allow: Number(r.allow) || 0, deny: Number(r.deny) || 0 })),
+      users: (index.permission_users ?? []).map((u) => ({ id: String(u.user?.id ?? ''), allow: Number(u.allow) || 0, deny: Number(u.deny) || 0 })),
+    }
   }
 
   async sendDirect(userId: string, content: string): Promise<boolean> {

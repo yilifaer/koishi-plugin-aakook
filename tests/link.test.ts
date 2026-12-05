@@ -1,7 +1,7 @@
 // K2: linking (spec section 9, items 1-10). Real Koishi + memory database + fake KOOK / QQ bots.
 
 import { Context } from 'koishi'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { escapeKmd, KookClient, KookRunner } from '../src/kook'
 import { describeStatus, generateCode, LinkService, parseCode, parseConfirm } from '../src/link'
 import { extendModels, newMemberRecord, Store } from '../src/store'
@@ -659,5 +659,129 @@ describe('11. 卡片按钮', () => {
     const replies = env.kook.directTo(A)
     expect(replies.filter((t) => t.includes('关联的 QQ'))).toHaveLength(1)
     expect(replies.filter((t) => t.includes('请稍后再试'))).toHaveLength(2)
+  })
+})
+
+describe('12. QQ 确认消息没发出去：补发一次', () => {
+  const FALLBACK = '✅ 关联成功。如果不是你本人操作，请联系管理员'
+  const warnings = () => (warn.mock.calls as unknown[][]).map((call) => call.map(String).join(' '))
+  let warn: ReturnType<typeof vi.spyOn>
+
+  beforeEach(() => {
+    warn = vi.spyOn((service as any).logger, 'warn')
+  })
+
+  it('关联成功，第一次返回 []：记一行 warn（不含验证码、只有后 3 位），群里补发一次并 @ 对方', async () => {
+    const code = await bind()
+    env.qqBot.emptySends = 1
+    await env.qqGroupMessage('10001', code)
+    expect(env.qqBot.attempts).toBe(2)
+    expect(env.qqBot.sent).toHaveLength(1)
+    expect(env.qqBot.sent[0]).toMatchObject({ text: `@10001 ${FALLBACK}`, ats: ['10001'] })
+    const lines = warnings().filter((line) => line.includes('QQ 回复'))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('001') // group 40001 and QQ 10001 end with 001
+    expect(lines[0]).not.toContain(code)
+    expect(lines[0]).not.toContain('10001')
+    expect(lines[0]).not.toContain('40001')
+    expect(await store.linkByKook(A)).toMatchObject({ qq: '10001' }) // the rest still happened
+    expect(changes).toHaveLength(1)
+  })
+
+  it('第一次发出去了（返回消息 ID）→ 不补发', async () => {
+    const code = await bind()
+    await env.qqGroupMessage('10001', code)
+    expect(env.qqBot.attempts).toBe(1)
+    expect(qqTexts()).toHaveLength(1)
+    expect(qqTexts()[0]).toContain('已关联 KOOK 账号')
+  })
+
+  it('换绑成功（私聊确认）第一次失败：补发一次，私聊里不 @', async () => {
+    await store.setLink(A, '10001', env.clock.now)
+    const code = await bind(B)
+    await env.qqGroupMessage('10001', code)
+    env.qqBot.sent.length = 0
+    env.qqBot.attempts = 0
+    env.qqBot.emptySends = 1
+    await env.qqPrivate('10001', `确认 ${code}`)
+    expect(await store.linkByKook(B)).toMatchObject({ qq: '10001' })
+    expect(env.qqBot.attempts).toBe(2)
+    expect(env.qqBot.sent).toEqual([expect.objectContaining({ text: FALLBACK, ats: [] })])
+  })
+
+  it('关联成功，验证码是在 QQ 私聊里发的：补发不 @', async () => {
+    const code = await bind()
+    env.qqBot.emptySends = 1
+    await env.qqPrivate('10001', code)
+    expect(env.qqBot.attempts).toBe(2)
+    expect(env.qqBot.sent).toEqual([expect.objectContaining({ text: FALLBACK, ats: [] })])
+  })
+
+  it('补发也失败 → 不再重试，只记日志', async () => {
+    const code = await bind()
+    env.qqBot.emptySends = 5
+    await env.qqGroupMessage('10001', code)
+    expect(env.qqBot.attempts).toBe(2)
+    expect(env.qqBot.sent).toEqual([])
+    expect(warnings().filter((line) => line.includes('没发出去'))).toHaveLength(2)
+  })
+
+  it('码无效：回复失败只记日志，不补发', async () => {
+    env.qqBot.emptySends = 5
+    await env.qqGroupMessage('10001', 'KOOK-ABC234')
+    expect(env.qqBot.attempts).toBe(1)
+    expect(env.qqBot.sent).toEqual([])
+    expect(warnings().filter((line) => line.includes('QQ 回复'))).toHaveLength(1)
+  })
+
+  it('need-confirm：回复失败只记日志，不补发', async () => {
+    await store.setLink(A, '10001', env.clock.now)
+    const code = await bind(B)
+    env.qqBot.emptySends = 5
+    await env.qqGroupMessage('10001', code)
+    expect(env.qqBot.attempts).toBe(1)
+  })
+
+  it('同一个 KOOK 账号重复关联（same）：回复失败只记日志，不补发', async () => {
+    await store.setLink(A, '10001', env.clock.now)
+    const code = await bind(A)
+    env.qqBot.emptySends = 5
+    await env.qqGroupMessage('10001', code)
+    expect(env.qqBot.attempts).toBe(1)
+  })
+
+  it('失败发生在首次发送 5 秒之后（可能是超时、其实已发出）→ 不补发', async () => {
+    const code = await bind()
+    env.qqBot.beforeSend = () => { env.clock.now += 6_000 }
+    env.qqBot.emptySends = 5
+    await env.qqGroupMessage('10001', code)
+    expect(env.qqBot.attempts).toBe(1)
+    expect(warnings().filter((line) => line.includes('QQ 回复'))).toHaveLength(1)
+  })
+
+  it('send 直接抛异常：当作发送失败，记 warn 并补发一次（不向外抛，关联后面的通知照常）', async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(['m1'])
+    const session = { isDirect: false, guildId: '40001', userId: '10001', send }
+    await expect((service as any).qqReply(session, '✅ 已关联', true)).resolves.toBeUndefined()
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(warnings().filter((line) => line.includes('QQ 回复'))).toHaveLength(1)
+    expect(warnings().join(' ')).not.toContain('boom')
+  })
+
+  it('send 抛异常、补发也抛异常：不向外抛，只记日志', async () => {
+    const send = vi.fn().mockRejectedValue(new Error('boom'))
+    const session = { isDirect: true, guildId: undefined, userId: '10001', send }
+    await expect((service as any).qqReply(session, '✅ 已关联', true)).resolves.toBeUndefined()
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it('Koishi 吞掉发送异常（返回 []）也算失败：补发一次', async () => {
+    const code = await bind()
+    env.qqBot.failSend = true
+    let calls = 0
+    env.qqBot.beforeSend = () => { if (++calls === 2) env.qqBot.failSend = false }
+    await env.qqGroupMessage('10001', code)
+    expect(calls).toBe(2)
+    expect(env.qqBot.sent).toEqual([expect.objectContaining({ text: `@10001 ${FALLBACK}` })])
   })
 })

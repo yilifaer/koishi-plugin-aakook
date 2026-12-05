@@ -20,6 +20,17 @@ export type Failure =
   /** A network-level error: no response, but a system code like ECONNRESET / ETIMEDOUT. */
   | { code: string }
 
+export interface FakeChannel {
+  id: string
+  name: string
+  is_category: boolean
+  parent_id: string
+  type: number
+  /** role id -> overwrite; role '0' (@全体成员) exists from the start, like in KOOK. */
+  roles: Map<string, { allow: number; deny: number }>
+  users: Map<string, { allow: number; deny: number }>
+}
+
 export class FakeKook implements KookBotLike {
   internal: KookInternal
   calls: KookCall[] = []
@@ -35,8 +46,21 @@ export class FakeKook implements KookBotLike {
   dmBlocked = new Set<string>()
   /** Page size the fake serves regardless of the request (to test paging); 0 = use the requested size. */
   forcePageSize = 0
+  /** Changes only what the single-user view (`getUserView`, the live look right before a kick) returns; `undefined` removes a field. */
+  viewPatch = new Map<string, Partial<FakeKookUser>>()
   /** Fail the user-list request for this page (1-based) once or always. */
   failPage: number | null = null
+  /** Next id `createGuildRole` hands out. */
+  nextRoleId = 6000000001
+  /** What a new role gets as `permissions` (the example in KOOK's docs for guild-role/create is not 0). */
+  newRolePermissions = 147643914
+  /** Answer `createGuildRole` / `updateGuildRole` with `[role]` (the shape of the docs' examples) instead of `role`. */
+  rolesAsArray = false
+  /** Leave `meta.page_total` out of the role and channel lists (some answers have no page count). */
+  omitPageTotal = false
+  /** Channels and categories (id -> channel); `createChannel` adds to it, tests may also add by hand. */
+  channels = new Map<string, FakeChannel>()
+  nextChannelId = 7000000001
   private failures: Array<{ method: string; match?: (params: any) => boolean; failure: Failure; times: number }> = []
 
   constructor() {
@@ -84,7 +108,49 @@ export class FakeKook implements KookBotLike {
         const size = p.page_size || 50
         const page = p.page ?? 1
         const all = [...this.roles.entries()].map(([role_id, r]) => ({ role_id, name: r.name, permissions: r.permissions }))
-        return { items: all.slice((page - 1) * size, page * size), meta: { page, page_total: Math.max(1, Math.ceil(all.length / size)), page_size: size, total: all.length } }
+        const meta: any = { page, page_total: Math.max(1, Math.ceil(all.length / size)), page_size: size, total: all.length }
+        if (this.omitPageTotal) delete meta.page_total
+        return { items: all.slice((page - 1) * size, page * size), meta }
+      }),
+      getChannelList: wrap('getChannelList', (p) => {
+        const size = p.page_size || 50
+        const page = p.page ?? 1
+        const all = [...this.channels.values()]
+        const meta: any = { page, page_total: Math.max(1, Math.ceil(all.length / size)), page_size: size, total: all.length }
+        if (this.omitPageTotal) delete meta.page_total
+        return { items: all.slice((page - 1) * size, page * size).map(({ roles: _r, users: _u, ...c }) => c), meta }
+      }),
+      createChannel: wrap('createChannel', (p) => {
+        const channel = this.addChannel(p.name, { category: p.is_category === 1, parentId: p.parent_id, type: p.type })
+        return { id: channel.id, name: channel.name, is_category: channel.is_category, parent_id: channel.parent_id, type: channel.type }
+      }),
+      getChannelRoleIndex: wrap('getChannelRoleIndex', (p) => {
+        const channel = this.channels.get(String(p.channel_id))
+        if (!channel) throw new Error('频道不存在')
+        return {
+          permission_overwrites: [...channel.roles].map(([role_id, v]) => ({ role_id: Number(role_id), ...v })),
+          permission_users: [...channel.users].map(([id, v]) => ({ user: { id }, ...v })),
+          permission_sync: 0,
+        }
+      }),
+      createChannelRole: wrap('createChannelRole', (p) => {
+        const channel = this.channels.get(String(p.channel_id))
+        if (!channel) throw new Error('频道不存在')
+        const table = p.type === 'role_id' ? channel.roles : channel.users
+        if (table.has(String(p.value))) throw new Error('权限已存在')
+        table.set(String(p.value), { allow: 0, deny: 0 })
+        return {}
+      }),
+      updateChannelRole: wrap('updateChannelRole', (p) => {
+        const channel = this.channels.get(String(p.channel_id))
+        if (!channel) throw new Error('频道不存在')
+        const entry = (p.type === 'role_id' ? channel.roles : channel.users).get(String(p.value))
+        if (!entry) throw new Error('权限不存在')
+        if (!this.ignoreChannelRoleUpdates) {
+          entry.allow = p.allow ?? entry.allow
+          entry.deny = p.deny ?? entry.deny
+        }
+        return {}
       }),
       getGuildView: wrap('getGuildView', (p) => {
         const owner = [...this.members.values()].find((u) => u.is_master)
@@ -95,7 +161,22 @@ export class FakeKook implements KookBotLike {
         if (!user) return { id: p.user_id } // KOOK still answers for a non-member, without guild roles
         // like the real API: the single-user view has no `is_master` (only the member list and the guild view tell who owns the server)
         const { is_master: _ignored, ...view } = user
-        return { ...view }
+        return { ...view, ...this.viewPatch.get(String(p.user_id)) }
+      }),
+      createGuildRole: wrap('createGuildRole', (p) => {
+        const roleId = this.nextRoleId++
+        this.roles.set(roleId, { name: p.name ?? '新角色', permissions: this.newRolePermissions })
+        // the real API answers with the new role object (`role_id` is a number)
+        const role = { role_id: roleId, name: p.name ?? '新角色', color: 0, position: 5, hoist: 0, mentionable: 0, permissions: this.newRolePermissions }
+        return this.rolesAsArray ? [role] : role
+      }),
+      updateGuildRole: wrap('updateGuildRole', (p) => {
+        const role = this.roles.get(Number(p.role_id))
+        if (!role) throw new Error('身份组不存在')
+        if (p.permissions !== undefined) role.permissions = p.permissions
+        if (p.name !== undefined) role.name = p.name
+        const answer = { role_id: Number(p.role_id), name: role.name, color: 0, position: 5, hoist: 0, mentionable: 0, permissions: role.permissions }
+        return this.rolesAsArray ? [answer] : answer
       }),
       createDirectMessage: wrap('createDirectMessage', (p) => {
         if (this.dmBlocked.has(String(p.target_id))) throw new Error('无法发送私信')
@@ -107,6 +188,19 @@ export class FakeKook implements KookBotLike {
         return { msg_id: `c${this.channel.length}` }
       }),
     }
+  }
+
+  /** `updateChannelRole` answers fine but changes nothing (to test the read-back check). */
+  ignoreChannelRoleUpdates = false
+
+  addChannel(name: string, options: { category?: boolean; parentId?: string; type?: number } = {}): FakeChannel {
+    const id = String(this.nextChannelId++)
+    const channel: FakeChannel = {
+      id, name, is_category: !!options.category, parent_id: options.parentId ?? '', type: options.type ?? 1,
+      roles: new Map([['0', { allow: 0, deny: 0 }]]), users: new Map(),
+    }
+    this.channels.set(id, channel)
+    return channel
   }
 
   addMember(user: FakeKookUser) {
@@ -129,7 +223,7 @@ export class FakeKook implements KookBotLike {
 
   /** Calls that change something in KOOK. */
   writes() {
-    const names = new Set(['grantGuildRole', 'revokeGuildRole', 'setGuildUserNickname', 'kickoutGuildUser', 'createDirectMessage', 'createMessage'])
+    const names = new Set(['grantGuildRole', 'revokeGuildRole', 'setGuildUserNickname', 'kickoutGuildUser', 'createGuildRole', 'updateGuildRole', 'createChannel', 'createChannelRole', 'updateChannelRole', 'createDirectMessage', 'createMessage'])
     return this.calls.filter((c) => names.has(c.method))
   }
 
