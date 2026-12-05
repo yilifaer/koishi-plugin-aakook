@@ -26,6 +26,7 @@ interface MemberRow {
   returnExtendedAt: Date | null
   leftAt: Date | null
   kickedByBot: boolean
+  protectedAt: Date | null
   lastCheckedAt: Date | null
   lastResult: string
 }
@@ -82,6 +83,7 @@ export function extendModels(ctx: Context) {
     returnExtendedAt: { type: 'timestamp', nullable: true },
     leftAt: { type: 'timestamp', nullable: true },
     kickedByBot: { type: 'boolean', initial: false },
+    protectedAt: { type: 'timestamp', nullable: true },
     lastCheckedAt: { type: 'timestamp', nullable: true },
     lastResult: { type: 'text', initial: '' },
   }, { primary: ['guildId', 'kookId'] })
@@ -132,6 +134,7 @@ export function rowToMember(row: MemberRow): MemberRecord {
     returnExtendedAt: ms(row.returnExtendedAt),
     leftAt: ms(row.leftAt),
     kickedByBot: !!row.kickedByBot,
+    protectedAt: ms(row.protectedAt),
     lastCheckedAt: ms(row.lastCheckedAt),
     lastResult: parseResult(row.lastResult),
   }
@@ -155,6 +158,7 @@ export function memberToRow(record: MemberRecord): MemberRow {
     returnExtendedAt: date(record.returnExtendedAt),
     leftAt: date(record.leftAt),
     kickedByBot: record.kickedByBot,
+    protectedAt: date(record.protectedAt),
     lastCheckedAt: date(record.lastCheckedAt),
     lastResult: record.lastResult ? JSON.stringify(record.lastResult) : '',
   }
@@ -165,7 +169,7 @@ export function newMemberRecord(guildId: string, kookId: string, firstSeenAt: nu
   return {
     guildId, kookId, firstSeenAt,
     everLinked: false, deadline: null, deadlineWhy: null, deadlineStart: null, reason: '',
-    finalRemindedAt: null, newRemindedAt: null, releasedKick: false, releasedRevoke: false, extendedAt: null, returnExtendedAt: null, leftAt: null, kickedByBot: false,
+    finalRemindedAt: null, newRemindedAt: null, releasedKick: false, releasedRevoke: false, extendedAt: null, returnExtendedAt: null, leftAt: null, kickedByBot: false, protectedAt: null,
     lastCheckedAt: null, lastResult: null,
   }
 }
@@ -194,6 +198,10 @@ export const kvKeys = {
   failures: (guildId: string) => `failures:${guildId}`,
   /** `(person, note)` -> when it was last put into a report (once a day). */
   notes: (guildId: string) => `notes:${guildId}`,
+  /** Corp ticker -> KOOK role id of the roles the plugin made (or claimed); the only roles it ever touches for corps. */
+  corpRoles: (guildId: string) => `corpRoles:${guildId}`,
+  /** Corp ticker -> the channel group made for it (`CorpChannelEntry`); a group is never made twice, a deleted one never again. */
+  corpChannels: (guildId: string) => `corpChannels:${guildId}`,
 }
 
 export class Store {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { breakerThreshold, planBatch } from '../src/policy'
+import { breakerThreshold, planBatch, whitelistHit } from '../src/policy'
 import { newMemberRecord } from '../src/store'
 import type {
   GroupResult, GuildContext, HoldState, KookMember, MemberRecord, PersonInput, PersonPlan, PlanInput, PlanResult, PlanSource, PolicyConfig,
@@ -11,6 +11,7 @@ const GUILD = '3000000001'
 const MEMBER = '2000000001'
 const ROLE_A = '2000000002'
 const ROLE_B = '2000000003'
+const WL_ROLE = '2000000009'
 
 const ALLOW = (card: string | null = null): GroupResult => ({ decision: 'allow', reason: 'OK', card })
 const DENY = (reason = 'NO_ACCESS'): GroupResult => ({ decision: 'deny', reason, card: null })
@@ -20,7 +21,7 @@ function cfg(over: Partial<PolicyConfig> = {}): PolicyConfig {
   return {
     mode: 'enforce', graceMs: 48 * H, remindBeforeMs: 12 * H, memberRoleId: MEMBER,
     roleMap: [{ roleId: ROLE_A, aaGroup: '90001', note: 'a' }, { roleId: ROLE_B, aaGroup: '90002', note: 'b' }],
-    whitelist: [], nicknameSync: true, keepUnlinkedRoles: true,
+    whitelist: [], whitelistRoles: [], qqWhitelist: [], nicknameSync: true, keepUnlinkedRoles: true,
     breakerCount: 5, breakerPercent: 10, breakerCooldownMs: 6 * H, kickPerHour: 10, ...over,
   }
 }
@@ -340,6 +341,57 @@ describe('提醒与顺延（测试 18、20、21、29b）', () => {
     expect(muchLater.kick).toBe(false); expect(muchLater.remind).toBe('last'); expect(muchLater.withheld).toContain('no-final-reminder')
   })
 
+  describe('graceHours 调整后的已有倒计时', () => {
+    const shorter = { config: { graceMs: 24 * H } }
+
+    it('调小：截止缩到 开始时间 + 新长度，不另外提醒', () => {
+      const out = one(deny(counting(10)), shorter) // 原截止 NOW+38h，新截止 NOW+14h，还没到最后提醒的时候
+      expect(out.record.deadline).toBe(start(10) + 24 * H)
+      expect(out.record.deadline).toBe(NOW + 14 * H)
+      expect(out.remind).toBeNull(); expect(out.countdown).toBe('none'); expect(out.kick).toBe(false)
+    })
+
+    it('调大：已有的截止不延长', () => {
+      const out = one(deny(counting(10)), { config: { graceMs: 96 * H } })
+      expect(out.record.deadline).toBe(start(10) + 48 * H)
+    })
+
+    it('调小后已经过期、没发过最后提醒：先发最后提醒（并顺延），不踢；提醒送达 1 小时后到期才踢', () => {
+      const first = one(deny(counting(30)), shorter) // 新截止是 6 小时前
+      expect(first.remind).toBe('last'); expect(first.kick).toBe(false)
+      expect(first.record.deadline).toBe(NOW + 12 * H) // 提醒后至少再留 remindBefore
+      // 提醒送达，过了 1 小时之后，没到顺延后的截止：不踢
+      const reminded = { ...first.record, finalRemindedAt: NOW }
+      expect(one(deny(reminded), { ...shorter, now: NOW + 2 * H }).kick).toBe(false)
+      // 到了截止：踢
+      expect(one(deny(reminded), { ...shorter, now: NOW + 12 * H }).kick).toBe(true)
+    })
+
+    it('调小后已经过期、最后提醒是不到 1 小时前发的：这一轮不踢，满 1 小时才踢', () => {
+      const r = counting(30, { finalRemindedAt: NOW - 30 * 60_000 }) // 开始于 30 小时前，提醒在 30 分钟前，新截止 6 小时前
+      expect(one(deny(r), shorter).kick).toBe(false)
+      expect(one(deny(r), { ...shorter, now: NOW + 31 * 60_000 }).kick).toBe(true)
+    })
+
+    it('调小后已经过期、最后提醒早于 enforceSince：不算数，先重新提醒', () => {
+      const r = counting(30, { finalRemindedAt: NOW - 20 * H })
+      const out = one(deny(r), { ...shorter, guild: { enforceSince: NOW - 1 * H } })
+      expect(out.remind).toBe('last'); expect(out.kick).toBe(false)
+    })
+
+    it('已经因最后提醒顺延过的截止不被调小改回去', () => {
+      const first = one(deny(counting(37))) // 顺延到 NOW+12h
+      const out = one(deny(first.record), { config: { graceMs: 24 * H } })
+      expect(out.record.deadline).toBe(NOW + 12 * H)
+    })
+
+    it('report 模式：调小也不开始倒计时、不写截止', () => {
+      const none = person('1000000001', { record: rec('1000000001', { everLinked: true }), member: DENY() })
+      const out = one(none, { ...shorter, config: { graceMs: 24 * H, mode: 'report' } })
+      expect(out.record.deadline).toBeNull(); expect(out.countdown).toBe('none')
+    })
+  })
+
   describe('F2 切换模式 / 恢复 / 回来之后，旧的最后提醒不算数', () => {
     // 72 小时倒计时已发过最后提醒，也已过期（提醒发在 sync 阶段 / 暂停前 / 离开前）
     const overdue = (over: Partial<MemberRecord> = {}) => counting(60, { deadline: NOW - 12 * H, finalRemindedAt: NOW - 30 * H, ...over })
@@ -473,7 +525,7 @@ describe('踢人（测试 22、23）', () => {
   })
 
   it('每一个条件缺一个都不踢', () => {
-    expect(kickOf({ record: reminded({ deadline: NOW + 1 }) }).kick).toBe(false) // 没到期
+    expect(kickOf({ record: reminded({ deadline: NOW + 1, deadlineStart: NOW + 1 - 48 * H }) }).kick).toBe(false) // 没到期
     expect(kickOf({ record: reminded({ finalRemindedAt: null }) }).kick).toBe(false)
     expect(kickOf({ record: reminded({ finalRemindedAt: NOW - 48 * H - 20 * 60_000 }) }).kick).toBe(false) // 提醒早于倒计时开始
     expect(kickOf({ record: reminded({ finalRemindedAt: NOW - 59 * 60_000 }) }).kick).toBe(false) // 提醒不足 1 小时
@@ -515,7 +567,7 @@ describe('踢人（测试 22、23）', () => {
   })
 
   it('kickPerHour：多的留到下一小时，先踢到期最早的', () => {
-    const list = ids(4).map((id, i) => person(id, { record: reminded({ kookId: id, deadline: NOW - (i + 1) * 60_000 }), member: DENY() }))
+    const list = ids(4).map((id, i) => person(id, { record: reminded({ kookId: id, deadline: NOW - (i + 1) * 60_000, deadlineStart: NOW - (i + 1) * 60_000 - 48 * H }), member: DENY() }))
     const r = run(list, { config: { kickPerHour: 2 }, guild: { kicksLastHour: 0 } })
     expect(r.people.map((p) => p.kick)).toEqual([false, false, true, true])
     expect(r.people[0].withheld).toContain('kick-per-hour')
@@ -885,5 +937,74 @@ describe('汇总与其他', () => {
     expect(out.record.lastResult).toMatchObject({ at: NOW, qq: '10001' })
     expect(out.record.lastResult!.roles[ROLE_A].decision).toBe('allow')
     expect(out.record.lastCheckedAt).toBe(NOW)
+  })
+})
+
+describe('白名单的另外两种来源：身份组、QQ 号', () => {
+  const ROLES = { whitelistRoles: [WL_ROLE] }
+  const QQS = { qqWhitelist: ['10001'] }
+  const reminded = (over: Partial<MemberRecord> = {}) => rec('1000000001', {
+    everLinked: true, deadline: NOW - 10 * 60_000, deadlineWhy: 'denied', deadlineStart: NOW - 48 * H - 10 * 60_000,
+    finalRemindedAt: NOW - 3 * H, ...over,
+  })
+
+  it('身份组命中：不提醒、不倒计时、不踢，身份组照常按 AA 给', () => {
+    const fresh = one(person('1000000001', { roles: [WL_ROLE], qq: null }), { config: ROLES })
+    expect(fresh.outcome).toBe('protected'); expect(fresh.countdown).toBe('none'); expect(fresh.remind).toBeNull(); expect(fresh.kick).toBe(false)
+    const due = one(person('1000000001', { roles: [WL_ROLE], member: DENY(), record: rec('1000000001', { deadline: NOW - 5 * H, deadlineWhy: 'denied', deadlineStart: NOW - 60 * H, finalRemindedAt: NOW - 20 * H }) }), { config: ROLES })
+    expect(due.kick).toBe(false)
+    const allowed = one(person('1000000001', { roles: [WL_ROLE], member: ALLOW('甲乙') }), { config: ROLES })
+    expect(allowed.grant).toEqual([MEMBER]); expect(allowed.nickname).toBe('甲乙')
+    const denied = one(person('1000000001', { roles: [WL_ROLE, MEMBER], member: DENY() }), { config: ROLES })
+    expect(denied.revoke).toEqual([MEMBER]); expect(denied.countdown).toBe('none'); expect(denied.remind).toBeNull()
+  })
+
+  it('没有这个身份组的人照常判定；身份组没配置时也不免检', () => {
+    expect(one(person('1000000001', { roles: [], qq: null }), { config: ROLES }).countdown).toBe('started')
+    expect(one(person('1000000001', { roles: [WL_ROLE], qq: null })).countdown).toBe('started')
+  })
+
+  it('巡检时有倒计时的人挂上白名单身份组：倒计时清掉', () => {
+    const r = rec('1000000001', { deadline: NOW + 10 * H, deadlineWhy: 'new', deadlineStart: NOW - 38 * H })
+    const out = one(person('1000000001', { record: r, roles: [WL_ROLE], qq: null }), { config: ROLES })
+    expect(out.countdown).toBe('cleared'); expect(out.record.deadline).toBeNull()
+  })
+
+  it('QQ 白名单命中：同样免检；换绑到不在名单里的 QQ 恢复正常判定', () => {
+    const hit = one(person('1000000001', { qq: '10001', member: DENY() }), { config: QQS })
+    expect(hit.outcome).toBe('protected'); expect(hit.countdown).toBe('none'); expect(hit.remind).toBeNull()
+    const moved = one(person('1000000001', { qq: '10002', member: DENY() }), { config: QQS })
+    expect(moved.outcome).toBe('denied'); expect(moved.countdown).toBe('started')
+    const r = rec('1000000001', { deadline: NOW + 10 * H, deadlineWhy: 'denied', deadlineStart: NOW - 38 * H })
+    expect(one(person('1000000001', { record: r, qq: '10001', member: DENY() }), { config: QQS }).countdown).toBe('cleared')
+    expect(one(person('1000000001', { qq: null }), { config: QQS }).countdown).toBe('started')
+  })
+
+  it('熔断计数不把白名单的人算进去', () => {
+    const list = ids(8).map((id, i) => person(id, {
+      record: reminded({ kookId: id, deadline: NOW - 60_000 }), member: DENY(), roles: i < 4 ? [WL_ROLE] : [],
+    }))
+    const r = run(list, { config: ROLES })
+    expect(r.alerts).toEqual([]); expect(r.people.filter((p) => p.kick)).toHaveLength(4)
+  })
+
+  it('从未绑定的人失去白名单身份组：从这一刻起算完整的倒计时，先发首次提醒', () => {
+    const first = one(person('1000000001', { roles: [WL_ROLE], qq: null }), { config: ROLES })
+    expect(first.record.protectedAt).toBe(NOW)
+    const later = NOW + H
+    const out = one(person('1000000001', { roles: [], qq: null, record: first.record }), { config: ROLES, now: later })
+    expect(out.countdown).toBe('started'); expect(out.remind).toBe('new')
+    expect(out.record.deadline).toBe(NOW + 48 * H)
+    // an old row without the field (null) behaves as before
+    const legacy = one(person('1000000001', { roles: [], qq: null }), { config: ROLES })
+    expect(legacy.remind).toBe('last')
+  })
+
+  it('whitelistHit：说明命中哪一种；身份组按字符串比较', () => {
+    const c = { whitelist: ['1000000001'], whitelistRoles: [WL_ROLE], qqWhitelist: ['10001'] }
+    expect(whitelistHit(c, '1000000001', [], null)).toEqual({ kind: 'kook' })
+    expect(whitelistHit(c, '1000000002', [ROLE_A, WL_ROLE], null)).toEqual({ kind: 'role', roleId: WL_ROLE })
+    expect(whitelistHit(c, '1000000002', [], '10001')).toEqual({ kind: 'qq' })
+    expect(whitelistHit(c, '1000000002', [ROLE_A], '10002')).toBeNull()
   })
 })

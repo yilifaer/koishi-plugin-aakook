@@ -25,6 +25,22 @@ export function breakerThreshold(
   return Math.max(1, Math.min(config.breakerCount, Math.floor((memberCount * config.breakerPercent) / 100)))
 }
 
+// ---------------------------------------------------------------- whitelist
+
+/** Which whitelist a person is on: KOOK user id, a held KOOK role, or the linked QQ. */
+export type WhitelistHit = { kind: 'kook' } | { kind: 'role'; roleId: string } | { kind: 'qq' }
+
+/** Any one source is enough. `roles` are the person's current role ids as strings; `qq` is the current link (or null). */
+export function whitelistHit(
+  config: Pick<PolicyConfig, 'whitelist' | 'whitelistRoles' | 'qqWhitelist'>, kookId: string, roles: readonly string[], qq: string | null,
+): WhitelistHit | null {
+  if (config.whitelist.includes(kookId)) return { kind: 'kook' }
+  const roleId = config.whitelistRoles.find((id) => roles.includes(id))
+  if (roleId !== undefined) return { kind: 'role', roleId }
+  if (qq !== null && config.qqWhitelist.includes(qq)) return { kind: 'qq' }
+  return null
+}
+
 // ---------------------------------------------------------------- per person draft
 
 /** What the person is, before time rules and breakers. */
@@ -66,7 +82,7 @@ function buildDraft(p: PersonInput, input: PlanInput): Draft {
   // Bots are never managed (they have no AA identity).
   if (m.isBot) return { input: p, kind: 'bot', outcome: 'protected', original, base, ...empty, isProtected: true }
 
-  const isProtected = m.isMaster || m.isAdmin || cfg.whitelist.includes(p.kookId)
+  const isProtected = m.isMaster || m.isAdmin || whitelistHit(cfg, p.kookId, m.roles, p.qq) !== null
   const held = new Set(m.roles)
   const heldManaged = [cfg.memberRoleId, ...cfg.roleMap.map((e) => e.roleId)].filter((id, i, a) => held.has(id) && a.indexOf(id) === i)
   const returned = original.leftAt !== null
@@ -158,6 +174,7 @@ function finalize(d: Draft, input: PlanInput, ctx: { released: Released; revokeB
   }
 
   let rec = judgedRecord(d, now, ctx.released)
+  if (d.isProtected) rec.protectedAt = now
   plan.record = rec
 
   if (ctx.revokeBlocked) {
@@ -183,8 +200,8 @@ function finalize(d: Draft, input: PlanInput, ctx: { released: Released; revokeB
   let start = rec.deadlineStart
   let startedNow = false
   if (deadline === null) {
-    // 4 / 5 / 7: new people count from max(firstSeen, activeSince); denied and lost-link people from now
-    start = d.kind === 'new' ? Math.max(rec.firstSeenAt, guild.activeSince ?? now) : now
+    // 4 / 5 / 7: new people count from max(firstSeen, activeSince, last time protected); denied and lost-link people from now
+    start = d.kind === 'new' ? Math.max(rec.firstSeenAt, guild.activeSince ?? now, rec.protectedAt ?? 0) : now
     deadline = start + cfg.graceMs
     rec.deadlineWhy = d.kind === 'new' ? 'new' : 'denied'
     rec.finalRemindedAt = null
@@ -192,9 +209,14 @@ function finalize(d: Draft, input: PlanInput, ctx: { released: Released; revokeB
     startedNow = true
     plan.countdown = 'started'
   } else {
-    // already counting: keep the end time, only the reason may change (new -> denied)
+    // already counting: the end time is kept (a bigger graceHours does not extend it), only the reason may change (new -> denied)
     if (d.kind !== 'new') rec.deadlineWhy = 'denied'
     if (start === null) start = deadline - cfg.graceMs
+    // a smaller graceHours shortens it. A deadline that was moved by an extension is tied to its final reminder: left alone.
+    // Overdue by the new length: the final reminder below still comes first (with its extension), and the kick rules
+    // need it to be at least an hour old and newer than enforceSince, so nobody is kicked on the strength of the new length alone.
+    const extended = (rec.extendedAt !== null && rec.extendedAt >= start) || (rec.returnExtendedAt !== null && rec.returnExtendedAt >= start)
+    if (!extended) deadline = Math.min(deadline, start + cfg.graceMs)
   }
   rec.deadlineStart = start
 

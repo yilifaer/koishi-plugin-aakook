@@ -64,6 +64,8 @@ export interface MemberRecord {
   /** When the person left the server; null = in the server. */
   leftAt: number | null
   kickedByBot: boolean
+  /** Last time the person was judged protected (whitelist, admin ...); null = never. A never-linked person who loses protection counts the grace period from here. */
+  protectedAt: number | null
   lastCheckedAt: number | null
   /** Latest judgement summary, for the 「状态」 command. */
   lastResult: StoredResult | null
@@ -130,6 +132,21 @@ export interface KookRole {
   isAdmin: boolean
 }
 
+/** A channel (or category) as seen in the channel list. */
+export interface KookChannel {
+  id: string
+  name: string
+  isCategory: boolean
+  /** Category id; '' = none. */
+  parentId: string
+}
+
+/** Permission overwrites of one channel (ids as strings; allow / deny are KOOK permission bit sets). */
+export interface ChannelRoles {
+  roles: Array<{ id: string; allow: number; deny: number }>
+  users: Array<{ id: string; allow: number; deny: number }>
+}
+
 /** Result of reading the whole member list. */
 export interface MemberListResult {
   /** True only if every page was read. When false, no kick and no "left the server" processing may happen. */
@@ -152,6 +169,17 @@ export interface KookApi {
   /** The user id of the server owner (`master_id` of the guild view), or null when KOOK did not tell. */
   getMasterId(guildId: string): Promise<string | null>
   listRoles(guildId: string): Promise<KookRole[]>
+  /** Make a new server role with this name (KOOK `guild-role/create`); returns it. */
+  createRole(guildId: string, name: string): Promise<KookRole>
+  /** Set a role's permissions, hoist and mentionable to 0 (KOOK `guild-role/update`); a new role starts with KOOK's default permissions. */
+  resetRole(guildId: string, roleId: string): Promise<void>
+  /** Every channel and category of the server (KOOK `channel/list`). Throws when the answer is not a trustworthy list. */
+  listChannels(guildId: string): Promise<KookChannel[]>
+  /** Make a text channel, voice channel or category (a category has no `parentId`). */
+  createChannel(guildId: string, name: string, options?: { parentId?: string; voice?: boolean; category?: boolean }): Promise<KookChannel>
+  /** Set one overwrite of a channel (creates it first when the channel has none for this role / user). */
+  setChannelRole(channelId: string, target: { type: 'role_id' | 'user_id'; value: string }, allow: number, deny: number): Promise<void>
+  getChannelRoles(channelId: string): Promise<ChannelRoles>
   /** Private message; returns false when it could not be delivered (never throws for "cannot DM"). */
   sendDirect(userId: string, content: string): Promise<boolean>
   /** Temp message only `userId` can see in a channel; false when it failed. */
@@ -172,6 +200,10 @@ export interface PolicyConfig {
   memberRoleId: string
   roleMap: RoleMapEntry[]
   whitelist: string[]
+  /** KOOK role ids: holding any of them counts as being on the whitelist. */
+  whitelistRoles: string[]
+  /** QQ numbers: a person whose linked QQ is in this list counts as being on the whitelist. */
+  qqWhitelist: string[]
   nicknameSync: boolean
   keepUnlinkedRoles: boolean
   breakerCount: number
@@ -261,7 +293,7 @@ export type Outcome =
   | 'denied'      // member group deny (linked)
   | 'unlinked'    // no link
   | 'unknown'     // AA could not tell: nothing touched
-  | 'protected'   // bot / server owner / admin role / whitelist: no kick, no reminder
+  | 'protected'   // bot / server owner / admin role / whitelist (id, role or QQ): no kick, no reminder
   | 'absent'      // not in the server
 
 /** What to do for one person. Guard executes it; none of it has happened yet when policy returns. */
@@ -378,7 +410,7 @@ export type AuditAction =
   | 'link' | 'unlink' | 'relink' | 'transfer'
   | 'grant' | 'revoke' | 'revoke-member' | 'nickname'
   | 'countdown-start' | 'countdown-clear' | 'countdown-extend'
-  | 'remind' | 'kick' | 'kick-released' | 'revoke-member-released' | 'hold' | 'release' | 'pause' | 'resume' | 'mode'
+  | 'corp-create' | 'corp-channel' | 'remind' | 'kick' | 'kick-released' | 'revoke-member-released' | 'hold' | 'release' | 'pause' | 'resume' | 'mode'
 
 /** The function policy.ts must export. Pure: no clock, no database, no network. */
 export type PlanBatchFn = (input: PlanInput) => PlanResult
